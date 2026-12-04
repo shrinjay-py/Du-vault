@@ -747,10 +747,11 @@ def login_panel_html() -> str:
 
 def simple_login_modal_html(course_options_html: str) -> str:
     return f"""
-<div class="modal" id="simpleAuthModal" onclick="if(event.target === this) closeModal('simpleAuthModal')">
-    <div class="modal-content">
-        <div class="modal-title">Quick Student Access</div>
-        <div class="helper-text" style="margin-bottom:14px;">Enter your email ID, name, and course once to create your profile. Each email can be used for one account only.</div>
+<div class="modal active required-gate" id="simpleAuthModal">
+    <div class="modal-content welcome-card">
+        <div class="welcome-badge">✦ DU PYQ VAULT</div>
+        <div class="modal-title" style="text-align:center; margin-bottom:6px;">Welcome to the Vault</div>
+        <div class="helper-text" style="text-align:center; margin-bottom:18px; font-size:0.8rem;">Enter your email ID, name, and course once to unlock papers. Each email creates one profile.</div>
         <form action="/user/login" method="POST" onsubmit="showLoader()">
             <div class="form-group">
                 <label>Email ID</label>
@@ -764,7 +765,7 @@ def simple_login_modal_html(course_options_html: str) -> str:
                 <label>Course</label>
                 <select name="course" required>{course_options_html}</select>
             </div>
-            <button type="submit" class="btn-pill btn-caramel" style="margin-top: 8px;">Continue</button>
+            <button type="submit" class="btn-pill btn-caramel" style="margin-top: 8px; padding: 12px 0;">Enter Vault →</button>
         </form>
     </div>
 </div>
@@ -1923,16 +1924,16 @@ div[style*="z-index"] [style*="fixed"] a[href*="render.com"] {
 @keyframes spinRing { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
 @keyframes pulseLogo { 0% { transform: scale(0.94); } 100% { transform: scale(1.05); } }
 header {
-    background: var(--espresso); color: #FAF6F2; padding: 14px 24px;
+    background: var(--espresso); color: #FAF6F2; padding: 11px 18px;
     position: sticky; top: 0; z-index: 50;
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
-.brand-title { font-family: 'Georgia', serif; font-size: 1.25rem; font-weight: bold; letter-spacing: 0.5px; text-decoration: none; color: #FAF6F2; }
-.brand-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
-.founder-tag { font-family: 'Georgia', serif; font-size: 0.9rem; color: #FAF6F2; text-align: right; line-height: 1.2; }
-.founder-tag span.founder-name { color: var(--caramel); font-weight: 700; font-size: 0.95rem; }
-.college-subtag { font-size: 0.52rem; color: #BFA898; font-family: 'Inter', sans-serif; text-transform: uppercase; letter-spacing: 0.5px; display: block; }
-.admin-lock-btn { background: transparent; border: 1px solid rgba(255,255,255,0.25); color: #FAF6F2; border-radius: 12px; padding: 5px 10px; font-size: 0.75rem; cursor: pointer; text-decoration: none; }
+.brand-title { font-family: 'Georgia', serif; font-size: 1.05rem; font-weight: bold; letter-spacing: 0.4px; text-decoration: none; color: #FAF6F2; white-space: nowrap; }
+.brand-right { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; }
+.founder-tag { font-family: 'Georgia', serif; font-size: 0.74rem; color: #FAF6F2; text-align: right; line-height: 1.15; white-space: nowrap; }
+.founder-tag span.founder-name { color: var(--caramel); font-weight: 700; font-size: 0.78rem; }
+.college-subtag { font-size: 0.46rem; color: #BFA898; font-family: 'Inter', sans-serif; text-transform: uppercase; letter-spacing: 0.4px; display: block; }
+.admin-lock-btn { background: transparent; border: 1px solid rgba(255,255,255,0.22); color: #FAF6F2; border-radius: 10px; padding: 4px 8px; font-size: 0.7rem; font-weight: 600; cursor: pointer; text-decoration: none; white-space: nowrap; }
 .admin-banner { background: #D4A373; color: #1E1A17; padding: 8px 24px; font-size: 0.82rem; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
 .admin-banner a { color: #641E16; text-decoration: underline; cursor: pointer; }
 .admin-banner form { display: inline; margin: 0; }
@@ -2014,7 +2015,7 @@ header {
 .bulk-del:disabled { opacity: 0.35; cursor: not-allowed; }
 .pick { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .pick input { width: 18px; height: 18px; accent-color: var(--caramel); cursor: pointer; }
-.user-chip { color: #FAF6F2; background: rgba(167,122,83,0.25); border: 1px solid rgba(167,122,83,0.5); border-radius: 12px; padding: 4px 10px; font-size: 0.75rem; font-weight: 600; cursor: pointer; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-chip { color: #FAF6F2; background: linear-gradient(135deg, rgba(167,122,83,0.35), rgba(167,122,83,0.18)); border: 1px solid rgba(167,122,83,0.55); border-radius: 11px; padding: 4px 10px; font-size: 0.72rem; font-weight: 600; cursor: pointer; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 {auth_css}
 .search-box input { width: 100%; padding: 12px 20px; border-radius: 25px; border: 1px solid var(--border-latte); background: var(--card-foam); font-size: 0.95rem; outline: none; margin-bottom: 12px; }
 .filters { display: flex; gap: 10px; margin-bottom: 16px; }
@@ -2028,13 +2029,19 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 .del-btn { background: none; border: none; color: #BA1A1A; font-size: 1.1rem; cursor: pointer; padding: 0 4px; }
 .card-title { font-family: 'Georgia', serif; font-size: 1.05rem; font-weight: bold; margin-bottom: 6px; }
 .card-meta { font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px; }
-.btn-pill { display: inline-block; text-align: center; width: 100%; padding: 10px 0; background: var(--espresso); color: #FAF6F2; text-decoration: none; font-size: 0.88rem; font-weight: 600; border-radius: 20px; border: none; cursor: pointer; }
-.btn-caramel { background: var(--caramel); }
+.btn-pill { display: inline-block; text-align: center; width: 100%; padding: 10px 0; background: var(--espresso); color: #FAF6F2; text-decoration: none; font-size: 0.88rem; font-weight: 600; border-radius: 20px; border: none; cursor: pointer; transition: transform 0.15s ease, opacity 0.15s ease; }
+.btn-pill:hover { opacity: 0.94; transform: translateY(-1px); }
+.btn-caramel { background: linear-gradient(135deg, #B9885D, #946640); }
 .fab-bar { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); display: flex; gap: 12px; z-index: 100; }
 .fab { padding: 13px 22px; border-radius: 30px; background: var(--espresso); color: #FAF6F2; border: none; font-size: 0.92rem; font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,0.25); cursor: pointer; }
-.modal { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(30,26,23,0.65); z-index: 200; align-items: center; justify-content: center; }
+.modal { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(24,20,17,0.68); backdrop-filter: blur(5px); z-index: 200; align-items: center; justify-content: center; animation: fadeBackdrop 0.22s ease; }
 .modal.active { display: flex; }
-.modal-content { background: var(--card-foam); width: 92%; max-width: 520px; border-radius: 20px; padding: 26px; max-height: 88vh; overflow-y: auto; }
+.modal.required-gate { z-index: 9500; background: rgba(20,16,13,0.78); backdrop-filter: blur(8px); }
+.modal-content { background: var(--card-foam); width: 92%; max-width: 520px; border-radius: 22px; padding: 26px; max-height: 88vh; overflow-y: auto; border: 1px solid var(--border-latte); box-shadow: 0 22px 50px rgba(0,0,0,0.35); animation: popCard 0.28s cubic-bezier(0.22, 1, 0.36, 1); }
+.welcome-card { max-width: 410px; padding: 24px 22px; border-radius: 24px; background: linear-gradient(180deg, #FFFDFB 0%, #FBF6F0 100%); }
+.welcome-badge { display: inline-block; margin: 0 auto 8px; padding: 4px 12px; border-radius: 999px; background: rgba(167,122,83,0.14); color: var(--caramel); font-size: 0.68rem; font-weight: 700; letter-spacing: 1.2px; }
+@keyframes fadeBackdrop { from { opacity: 0; } to { opacity: 1; } }
+@keyframes popCard { from { opacity: 0; transform: translateY(14px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 .modal-title { font-family: 'Georgia', serif; font-size: 1.25rem; font-weight: bold; margin-bottom: 14px; }
 .form-group { margin-bottom: 14px; }
 .form-group label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 5px; }
@@ -2062,6 +2069,14 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 #pdfViewerModal.chrome-hidden .pdf-page-canvas { border-radius: 0; }
 .pdf-spinner { width: 44px; height: 44px; border: 3px solid rgba(167, 122, 83, 0.25); border-top: 3px solid var(--caramel); border-radius: 50%; animation: spinRing 0.9s linear infinite; margin-bottom: 14px; }
 @media (max-width: 480px) {
+    header { padding: 9px 12px; gap: 6px; }
+    .brand-title { font-size: 0.94rem; }
+    .brand-right { gap: 6px; }
+    .founder-tag { font-size: 0.66rem; }
+    .founder-tag span.founder-name { font-size: 0.7rem; }
+    .college-subtag { font-size: 0.42rem; }
+    .admin-lock-btn { padding: 4px 7px; font-size: 0.66rem; border-radius: 9px; }
+    .user-chip { padding: 4px 8px; font-size: 0.68rem; max-width: 110px; }
     .subject-grid { grid-template-columns: repeat(2, 1fr); }
     .subject-grid { gap: 10px; }
     .subject-card { padding: 12px 8px 12px; border-radius: 20px; }
@@ -2085,11 +2100,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 <header>
     <a href="/" class="brand-title">DU VAULT</a>
     <div class="brand-right">
-        <div class="founder-tag">
-            <div> C/B- <span class="founder-name">Shrinjay</span></div>
-            <span class="college-subtag">(Hansraj College)</span>
-        </div>
-        {admin_header_btn}
+        {header_right_content}
     </div>
 </header>
 {admin_banner_html}
@@ -2288,7 +2299,11 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         if (document.querySelector('.card-item')) { setTimeout(() => loadPdfJs().catch(() => {}), 1500); }
     });
     function openModal(id) { document.getElementById(id).classList.add('active'); }
-    function closeModal(id) { document.getElementById(id).classList.remove('active'); }
+    function closeModal(id) {
+        const el = document.getElementById(id);
+        if (el && el.classList.contains('required-gate')) return;
+        if (el) el.classList.remove('active');
+    }
     function showLoader() {
         const loader = document.getElementById('loading-screen');
         if (loader) loader.classList.remove('fade-out');
@@ -2711,6 +2726,7 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     bg_modal = ""
     icon_size_modal = ""
     admin_users_modal = ""
+    has_student = bool(s_user or user)
 
     icon_box_size = int(SNAP.get("icon_size") or 48)
     icon_svg_size = max(16, int(icon_box_size * 0.48))
@@ -3025,7 +3041,7 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     up_sem_opts = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in SEMESTERS[1:])
     if admin:
         admin_users_modal = admin_users_modal_html(all_simple_users())
-        admin_header_btn = '<form action="/logout" method="POST" style="margin:0;"><button type="submit" class="admin-lock-btn">Logout</button></form>'
+        header_right_content = '<form action="/logout" method="POST" style="margin:0;"><button type="submit" class="admin-lock-btn">Logout</button></form>'
         admin_banner_html = f'<div class="admin-banner"><span>⚡ Host Controls Unlocked</span><span><a onclick="openModal(\'adminUsersModal\')" style="cursor:pointer;">👥 Logged-In Users</a> &nbsp;&nbsp; <a onclick="openModal(\'iconSizeModal\')" style="cursor:pointer;">📐 Icon Size ({icon_box_size}px)</a> &nbsp;&nbsp; <a href="/diag">Speed check</a> &nbsp;&nbsp; <form action="/logout" method="POST"><button type="submit">Lock</button></form></span></div>'
         fab_controls = """
         <div class="fab-bar">
@@ -3033,28 +3049,21 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
             <button class="fab" style="background: var(--caramel);" onclick="openModal('linkModal')">🔗 Add Link</button>
         </div>
         """
-    else:
-        admin_header_btn = '<button onclick="openModal(\'loginModal\')" class="admin-lock-btn">Admin</button>'
-        if s_user:
-            admin_header_btn = (
-                f'<button type="button" onclick="openModal(\'profileModal\')" class="user-chip">👤 {esc(s_user["display_name"])}</button>'
-                + admin_header_btn
-            )
-        else:
-            admin_header_btn = (
-                '<button type="button" onclick="openModal(\'simpleAuthModal\')" class="admin-lock-btn login-cta">Login / Profile</button>'
-                + admin_header_btn
-            )
-        if SUPABASE_ON and user:
-            admin_header_btn = (
-                '<form action="/logout-user" method="POST" style="margin:0; display:flex; align-items:center; gap:8px;">'
-                f'<span class="user-chip">👤 {esc(user["n"])}</span>'
-                '<button type="submit" class="admin-lock-btn">Logout</button></form>'
-            ) + admin_header_btn
-        elif SUPABASE_ON and not s_user:
-            admin_header_btn = '<button onclick="openModal(\'userLoginModal\')" class="admin-lock-btn login-cta">Google/OTP</button>' + admin_header_btn
+    elif has_student:
+        chip_label = s_user["display_name"] if s_user else user["n"]
+        modal_target = "profileModal" if s_user else "userLoginModal"
+        header_right_content = f'<button type="button" onclick="openModal(\'{modal_target}\')" class="user-chip">👤 {esc(chip_label)}</button>'
         admin_banner_html = ""
         fab_controls = ""
+    else:
+        header_right_content = (
+            '<div class="founder-tag"><div>C/B- <span class="founder-name">Shrinjay</span></div><span class="college-subtag">(Hansraj College)</span></div>'
+            '<button type="button" onclick="openModal(\'loginModal\')" class="admin-lock-btn">Admin</button>'
+        )
+        admin_banner_html = ""
+        fab_controls = ""
+
+    show_popup = (not admin) and (not has_student)
     content = HTML_TEMPLATE
     content = content.replace("{upload_course_options}", up_course_opts)
     content = content.replace("{upload_sem_options}", up_sem_opts)
@@ -3067,9 +3076,9 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     content = content.replace("{bg_layer}", bg_layer)
     content = content.replace("{bg_modal}", bg_modal)
     content = content.replace("{icon_size_modal}", icon_size_modal)
-    content = content.replace("{simple_user_modal}", profile_modal_html(s_user, up_course_opts) if s_user else simple_login_modal_html(up_course_opts))
+    content = content.replace("{simple_user_modal}", profile_modal_html(s_user, up_course_opts) if s_user else (simple_login_modal_html(up_course_opts) if show_popup else ""))
     content = content.replace("{admin_users_modal}", admin_users_modal)
-    content = content.replace("{admin_header_btn}", admin_header_btn)
+    content = content.replace("{header_right_content}", header_right_content)
     content = content.replace("{user_login_modal}", login_modal_html() if SUPABASE_ON and not user and not admin else "")
     content = content.replace("{auth_js}", AUTH_JS if SUPABASE_ON and not user and not admin else "")
     content = content.replace("{auth_css}", AUTH_CSS if SUPABASE_ON else "")
