@@ -3100,7 +3100,8 @@ def simple_user_login(
     active_user = current_simple_user(request)
     if active_user:
         if active_user["email"].strip().lower() == mail:
-            return RedirectResponse(url=f"/?notice={urlq(f'Welcome back, {active_user[\"display_name\"]}!')}", status_code=303)
+            active_name = active_user["display_name"]
+            return RedirectResponse(url=f"/?notice={urlq(f'Welcome back, {active_name}!')}", status_code=303)
         return RedirectResponse(
             url=f"/?notice={urlq('!This browser already has an active account. Clear your session first before using a different email.')}",
             status_code=303,
