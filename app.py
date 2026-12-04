@@ -9,17 +9,20 @@ import hashlib
 import json
 import logging
 import secrets
+import base64
 import difflib
 import unicodedata
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
+import urllib.request
+import urllib.error
 from collections import OrderedDict
 import libsql_experimental as sqlite3
 from fastapi import FastAPI, UploadFile, File, Form, Response, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.concurrency import run_in_threadpool
 
@@ -80,6 +83,220 @@ def revoke_session(request: Request):
         _REVOKED.pop(k, None)
     if session:
         _REVOKED[session[0]] = session[1]
+
+
+# ───────────────────────── SIMPLE ONE-TIME LOGIN (EMAIL + NAME + COURSE) ─────────────────────────
+SIMPLE_USER_COOKIE = "__Host-du_student_session" if COOKIE_SECURE else "du_student_session"
+SIMPLE_USER_TTL = 60 * 60 * 24 * 365  # 1 year once submitted
+
+
+def make_simple_user_token(user_id: int) -> str:
+    body = f"{user_id}.{int(time.time()) + SIMPLE_USER_TTL}.{secrets.token_urlsafe(10)}"
+    return f"{body}.{_sign('stu|' + body)}"
+
+
+def current_simple_user(request: Request):
+    token = request.cookies.get(SIMPLE_USER_COOKIE, "")
+    try:
+        uid_s, exp_s, nonce, sig = token.split(".")
+        if not hmac.compare_digest(sig, _sign(f"stu|{uid_s}.{exp_s}.{nonce}")):
+            return None
+        if int(exp_s) <= time.time():
+            return None
+        uid = int(uid_s)
+        rows = _q(
+            "SELECT id, email, display_name, course, created_at FROM du_profiles WHERE id = ?",
+            (uid,),
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        return {
+            "id": r[0],
+            "email": r[1],
+            "display_name": r[2],
+            "course": r[3] or "B.Sc (Hons) Botany",
+            "created_at": r[4] or "",
+        }
+    except Exception:
+        return None
+
+
+def all_simple_users():
+    return _q(
+        "SELECT id, email, display_name, course, created_at FROM du_profiles ORDER BY id DESC"
+    )
+
+
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_KEY = (os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_PUBLISHABLE_KEY") or "").strip()
+SITE_URL = (os.getenv("SITE_URL") or "").strip().rstrip("/")
+ALLOWED_PHONE_PREFIXES = tuple(p.strip() for p in os.getenv("ALLOWED_PHONE_PREFIXES", "+91").split(",") if p.strip())
+USER_SESSION_TTL = max(1, int(os.getenv("USER_SESSION_DAYS", "30") or 30)) * 86400
+OTP_HOURLY_CAP = int(os.getenv("OTP_HOURLY_CAP", "300") or 300)
+
+_su = urllib.parse.urlparse(SUPABASE_URL)
+SUPABASE_ON = bool(
+    SUPABASE_URL and SUPABASE_KEY
+    and (_su.scheme == "https" or (_su.scheme == "http" and _su.hostname in ("127.0.0.1", "localhost")))
+)
+if (SUPABASE_URL or SUPABASE_KEY) and not SUPABASE_ON:
+    log.warning("Sign-in is disabled: SUPABASE_URL must start with https:// and SUPABASE_ANON_KEY must be set")
+REQUIRE_LOGIN = SUPABASE_ON and os.getenv("REQUIRE_LOGIN", "0") == "1"
+if os.getenv("REQUIRE_LOGIN", "0") == "1" and not SUPABASE_ON:
+    log.warning("REQUIRE_LOGIN is ignored because sign-in (Supabase) is not configured")
+
+USER_COOKIE = "__Host-du_user_session" if COOKIE_SECURE else "du_user_session"
+PKCE_COOKIE = "__Host-du_pkce" if COOKIE_SECURE else "du_pkce"
+USER_KEY = hashlib.sha256(f"user|{os.getenv('SESSION_SECRET', '')}|{ADMIN_PASSWORD}".encode()).digest()
+_USER_REVOKED = {}
+_OTP_SENT = {}
+_OTP_IP = {}
+_OTP_ALL = []
+_OTP_BAD = {}
+_OTP_BAD_IP = {}
+
+
+class AuthError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _user_sig(body: str) -> str:
+    return hmac.new(USER_KEY, body.encode(), hashlib.sha256).hexdigest()
+
+
+def make_user_token(uid: str, label: str, provider: str) -> str:
+    payload = {"u": uid, "n": label[:40], "p": provider, "e": int(time.time()) + USER_SESSION_TTL, "r": secrets.token_urlsafe(12)}
+    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
+    return f"{body}.{_user_sig(body)}"
+
+
+def current_user(request: Request):
+    token = request.cookies.get(USER_COOKIE, "")
+    try:
+        body, sig = token.split(".")
+        if not hmac.compare_digest(sig, _user_sig(body)):
+            return None
+        data = json.loads(_unb64(body))
+        if data["e"] <= time.time() or data["r"] in _USER_REVOKED:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def supabase_call(path: str, payload=None, method: str = "POST"):
+    body = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        SUPABASE_URL + path, data=body, method=method,
+        headers={"apikey": SUPABASE_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read() or b"{}")
+        except Exception:
+            detail = {}
+        message = str(detail.get("msg") or detail.get("error_description") or detail.get("message") or "")
+        raise AuthError(message or "Request refused", exc.code)
+    except Exception as exc:
+        log.warning("sign-in service unreachable: %s", exc)
+        raise AuthError("The sign-in service could not be reached. Please try again.", 503)
+
+
+def normalize_phone(raw: str):
+    text = re.sub(r"[^\d+]", "", raw or "")
+    digits = re.sub(r"\D", "", text)
+    if text.startswith("+"):
+        number = "+" + digits
+    elif len(digits) == 10 and digits[0] in "6789":
+        number = "+91" + digits
+    elif len(digits) == 12 and digits.startswith("91"):
+        number = "+" + digits
+    elif len(digits) == 11 and digits.startswith("0"):
+        number = "+91" + digits[1:]
+    else:
+        return None
+    if not re.fullmatch(r"\+[1-9]\d{7,14}", number):
+        return None
+    if number.startswith("+91") and not re.fullmatch(r"\+91[6-9]\d{9}", number):
+        return None
+    if ALLOWED_PHONE_PREFIXES and not number.startswith(ALLOWED_PHONE_PREFIXES):
+        return None
+    return number
+
+
+def mask_phone(number: str) -> str:
+    digits = re.sub(r"\D", "", number or "")
+    return ("\u2022" * 6 + digits[-4:]) if digits else ""
+
+
+def _recent(items, window, now):
+    return [t for t in items if now - t < window]
+
+
+def auth_json(ok: bool, message: str = "", status: int = 200, **extra) -> JSONResponse:
+    body = {"ok": ok, **extra}
+    if message:
+        body["error" if not ok else "message"] = message
+    return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+def site_origin(request: Request) -> str:
+    if SITE_URL:
+        return SITE_URL
+    return f"{'https' if COOKIE_SECURE else 'http'}://{request.headers.get('host', '')}"
+
+
+def save_user(uid: str, email: str, masked_phone: str, name: str, provider: str):
+    now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO du_users (id, email, phone, name, provider, created_at, last_login, logins) VALUES (?, ?, ?, ?, ?, ?, ?, 1) "
+        "ON CONFLICT(id) DO UPDATE SET email = excluded.email, phone = excluded.phone, name = excluded.name, "
+        "provider = excluded.provider, last_login = excluded.last_login, logins = logins + 1",
+        (uid, email, masked_phone, name, provider, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+
+def complete_login(data: dict, provider: str, response):
+    user = data.get("user") or {}
+    uid = str(user.get("id") or "")
+    if not uid or not data.get("access_token"):
+        raise AuthError("Sign-in did not return an account.", 502)
+    meta = user.get("user_metadata") or {}
+    phone = re.sub(r"\D", "", str(user.get("phone") or ""))
+    email = str(user.get("email") or "")[:120]
+    name = clean_text(str(meta.get("full_name") or meta.get("name") or ""), 60)
+    masked = ("\u2022" * 6 + phone[-4:]) if phone else ""
+    label = name.split(" ")[0] if name else (masked or (email.split("@")[0][:20] if email else "Student"))
+    try:
+        save_user(uid, email, masked, name, provider)
+    except Exception as exc:
+        log.warning("could not record user %s: %s", uid[:8], exc)
+    response.set_cookie(
+        key=USER_COOKIE, value=make_user_token(uid, label, provider), httponly=True,
+        secure=COOKIE_SECURE, samesite="lax", path="/", max_age=USER_SESSION_TTL,
+    )
+    response.delete_cookie(key=PKCE_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+    log.info("USER login provider=%s uid=%s", provider, uid[:8])
+    return response
 
 
 def esc(value) -> str:
@@ -212,6 +429,14 @@ _EXEC = ThreadPoolExecutor(max_workers=4, thread_name_prefix="snap")
 SNAP_TTL = 45
 
 
+def sem_rank(sem_val) -> int:
+    s = str(sem_val or "").strip().lower()
+    m = re.search(r"([1-8])", s)
+    if m:
+        return int(m.group(1))
+    return 99
+
+
 def _q(sql, params=()):
     for attempt in (1, 2):
         conn = get_db()
@@ -246,9 +471,11 @@ def apply_courses(rows):
 def apply_curriculum(rows):
     fresh, style = {}, {}
     for c, sm, n, ic, col in rows:
-        fresh.setdefault(c, {}).setdefault(sm, []).append(n)
+        sm_key = sm or "Sem 1"
+        fresh.setdefault(c, {}).setdefault(sm_key, []).append(n)
         if ic or col:
-            style[(c, n)] = (ic or "", col or "")
+            style[(c, sm_key, n)] = (ic or "", col or "")
+            style.setdefault((c, n), (ic or "", col or ""))
     CURRICULUM.clear()
     CURRICULUM.update(fresh)
     SUBJECT_STYLE.clear()
@@ -314,13 +541,24 @@ def snap_subcounts(course):
     out = {}
     for r in SNAP["papers"]:
         if r[2] == course:
-            k = (r[8] or UNSORTED, r[3])
+            sm = r[3] or "Sem 1"
+            sub = r[8] or UNSORTED
+            k = (sub, sm)
             out[k] = out.get(k, 0) + 1
-    return [(sub, sm, n) for (sub, sm), n in out.items()]
+    return sorted(
+        [(sub, sm, n) for (sub, sm), n in out.items()],
+        key=lambda item: (sem_rank(item[1]), item[1].lower(), item[0].lower()),
+    )
 
 
-def snap_years(course, subject):
-    return {r[4] for r in SNAP["papers"] if r[2] == course and (r[8] or UNSORTED) == subject and r[4]}
+def snap_years(course, subject, sem: str = ""):
+    return {
+        r[4] for r in SNAP["papers"]
+        if r[2] == course
+        and (r[8] or UNSORTED) == subject
+        and (not sem or sem == "All Semesters" or r[3] == sem)
+        and r[4]
+    }
 
 
 def snap_known_subjects():
@@ -335,14 +573,23 @@ def snap_records(course, subject, sem, year, q):
             continue
         if subject and (r[8] or UNSORTED) != subject:
             continue
-        if sem != "All Semesters" and not subject and r[3] != sem:
+        if sem != "All Semesters" and r[3] != sem:
             continue
-        if subject and year and year != "All Years" and (r[4] or "") != year:
+        if year and year != "All Years" and (r[4] or "") != year:
             continue
-        if ql and not any(ql in str(x or "").lower() for x in (r[1], r[2], r[4], r[8])):
+        if ql and not any(ql in str(x or "").lower() for x in (r[1], r[2], r[3], r[4], r[8])):
             continue
         out.append(r)
-    out.sort(key=lambda r: ((r[4] or ""), r[0]), reverse=True)
+    out.sort(
+        key=lambda r: (
+            sem_rank(r[3]),
+            str(r[3] or "").lower(),
+            str(r[8] or UNSORTED).lower(),
+            -(int(r[4]) if str(r[4] or "").isdigit() else 0),
+            str(r[4] or ""),
+            -int(r[0] or 0),
+        )
+    )
     return out
 
 
@@ -366,7 +613,289 @@ def blob_put(key, value, size):
             _BLOB_BYTES -= sz
 
 
-MAX_REQUEST_BYTES = 160 * 1024 * 1024
+MAX_FILES_PER_UPLOAD = 100
+MAX_REQUEST_BYTES = 400 * 1024 * 1024
+GATE_EXEMPT = {"/healthz", "/manifest.json", "/icon.svg", "/sw.js", "/login", "/logout", "/logout-user", "/bg", "/user/login", "/user/logout", "/user/profile"}
+
+GOOGLE_G = (
+    '<svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true">'
+    '<path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>'
+    '<path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>'
+    '<path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>'
+    '<path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>'
+)
+
+AUTH_CSS = r"""
+.auth-panel { display: flex; flex-direction: column; gap: 14px; }
+.google-btn { display: flex; align-items: center; justify-content: center; gap: 10px; background: #fff; color: #1f1f1f; border: 1px solid #dadce0; border-radius: 22px; padding: 12px 16px; font-weight: 600; font-size: 0.92rem; text-decoration: none; }
+.google-btn:hover { background: #f8f9fa; box-shadow: 0 1px 4px rgba(0,0,0,0.15); }
+.auth-or { display: flex; align-items: center; gap: 10px; color: var(--text-muted); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 1px; }
+.auth-or::before, .auth-or::after { content: ""; flex: 1; height: 1px; background: var(--border-latte); }
+.auth-panel label { display: block; font-size: 0.82rem; font-weight: 600; margin-bottom: 6px; }
+.phone-row { display: flex; gap: 8px; }
+.phone-row .cc { display: flex; align-items: center; padding: 0 12px; border-radius: 12px; border: 1px solid var(--border-latte); background: var(--bg-latte); font-weight: 600; }
+.auth-panel input[type=tel], .auth-panel input[type=text] { flex: 1; width: 100%; padding: 12px; border-radius: 12px; border: 1px solid var(--border-latte); background: var(--bg-latte); outline: none; font-size: 1rem; }
+.auth-panel input.otp { letter-spacing: 0.5em; text-align: center; font-size: 1.3rem; }
+.auth-msg { min-height: 1.2em; font-size: 0.84rem; font-weight: 600; }
+.auth-msg.bad { color: #BA1A1A; }
+.auth-msg.good { color: #2F5A1F; }
+.linkbtn { background: none; border: none; color: var(--caramel); font-weight: 600; cursor: pointer; font-size: 0.84rem; padding: 6px 0; text-decoration: underline; }
+.linkbtn:disabled { color: var(--text-muted); text-decoration: none; cursor: default; }
+.user-chip { color: #FAF6F2; font-size: 0.8rem; font-weight: 600; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.login-cta { background: var(--caramel); border-color: var(--caramel); font-weight: 700; }
+"""
+
+AUTH_JS = r"""
+    let otpPhone = '';
+    let resendTimer = null;
+    function authSetMsg(text, good) {
+        const el = document.getElementById('authMsg');
+        if (!el) { return; }
+        el.textContent = text || '';
+        el.className = 'auth-msg' + (text ? (good ? ' good' : ' bad') : '');
+    }
+    async function authPost(url, fields) {
+        const fd = new FormData();
+        Object.keys(fields).forEach(k => fd.append(k, fields[k]));
+        const r = await fetch(url, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+        try { return await r.json(); } catch (err) { return { ok: false, error: 'Something went wrong. Please try again.' }; }
+    }
+    function startResendTimer(seconds) {
+        const btn = document.getElementById('resendBtn');
+        let left = seconds;
+        clearInterval(resendTimer);
+        btn.disabled = true;
+        btn.textContent = 'Resend OTP in ' + left + 's';
+        resendTimer = setInterval(() => {
+            left -= 1;
+            if (left <= 0) { clearInterval(resendTimer); btn.disabled = false; btn.textContent = 'Resend OTP'; }
+            else { btn.textContent = 'Resend OTP in ' + left + 's'; }
+        }, 1000);
+    }
+    async function requestOtp(phone) {
+        authSetMsg('Sending OTP...', true);
+        const data = await authPost('/auth/phone/send', { phone: phone });
+        if (!data.ok) { authSetMsg(data.error || 'Could not send the OTP.', false); return false; }
+        otpPhone = phone;
+        document.getElementById('phoneForm').style.display = 'none';
+        document.getElementById('otpForm').style.display = 'block';
+        document.getElementById('otpTo').textContent = data.phone || phone;
+        authSetMsg('OTP sent. It can take a minute to arrive.', true);
+        startResendTimer(60);
+        document.getElementById('otpInput').focus();
+        return true;
+    }
+    async function sendOtp(event) {
+        if (event) { event.preventDefault(); }
+        const btn = document.getElementById('sendBtn');
+        btn.disabled = true;
+        await requestOtp(document.getElementById('phoneInput').value.trim());
+        btn.disabled = false;
+        return false;
+    }
+    async function resendOtp() {
+        const btn = document.getElementById('resendBtn');
+        btn.disabled = true;
+        await requestOtp(otpPhone);
+        return false;
+    }
+    async function verifyOtp(event) {
+        if (event) { event.preventDefault(); }
+        const btn = document.getElementById('verifyBtn');
+        btn.disabled = true;
+        authSetMsg('Checking...', true);
+        const data = await authPost('/auth/phone/verify', { phone: otpPhone, token: document.getElementById('otpInput').value.trim() });
+        if (!data.ok) { btn.disabled = false; authSetMsg(data.error || 'Could not verify the OTP.', false); return false; }
+        authSetMsg('Signed in! Loading...', true);
+        window.location.href = data.redirect || '/';
+        return false;
+    }
+    function changeNumber() {
+        clearInterval(resendTimer);
+        document.getElementById('otpForm').style.display = 'none';
+        document.getElementById('phoneForm').style.display = 'block';
+        document.getElementById('otpInput').value = '';
+        authSetMsg('', true);
+    }
+"""
+
+
+def login_panel_html() -> str:
+    return f"""
+    <div class="auth-panel">
+        <a class="google-btn" href="/auth/google">{GOOGLE_G}<span>Continue with Google</span></a>
+        <div class="auth-or">or use your mobile number</div>
+        <form id="phoneForm" onsubmit="return sendOtp(event)" style="margin:0;">
+            <label for="phoneInput">Mobile number</label>
+            <div class="phone-row"><span class="cc">+91</span>
+                <input type="tel" id="phoneInput" inputmode="numeric" autocomplete="tel-national" maxlength="16" placeholder="10-digit mobile number" required></div>
+            <button type="submit" class="btn-pill" id="sendBtn" style="margin-top:12px;">Send OTP</button>
+        </form>
+        <form id="otpForm" onsubmit="return verifyOtp(event)" style="margin:0; display:none;">
+            <label for="otpInput">Enter the 6-digit OTP sent to <b id="otpTo"></b></label>
+            <input type="text" class="otp" id="otpInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="------" required>
+            <button type="submit" class="btn-pill btn-caramel" id="verifyBtn" style="margin-top:12px;">Verify &amp; Continue</button>
+            <div style="display:flex; justify-content:space-between; margin-top:6px;">
+                <button type="button" class="linkbtn" id="resendBtn" onclick="return resendOtp()" disabled>Resend OTP</button>
+                <button type="button" class="linkbtn" onclick="changeNumber()">Change number</button>
+            </div>
+        </form>
+        <div id="authMsg" class="auth-msg" role="alert"></div>
+    </div>
+    """
+
+
+def simple_login_modal_html(course_options_html: str) -> str:
+    return f"""
+<div class="modal" id="simpleAuthModal" onclick="if(event.target === this) closeModal('simpleAuthModal')">
+    <div class="modal-content">
+        <div class="modal-title">Quick Student Access</div>
+        <div class="helper-text" style="margin-bottom:14px;">Enter your email ID, name, and course once to create your profile. Each email can be used for one account only.</div>
+        <form action="/user/login" method="POST" onsubmit="showLoader()">
+            <div class="form-group">
+                <label>Email ID</label>
+                <input type="email" name="email" maxlength="120" placeholder="you@example.com" required autofocus>
+            </div>
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" name="display_name" maxlength="60" placeholder="Your full name" required>
+            </div>
+            <div class="form-group">
+                <label>Course</label>
+                <select name="course" required>{course_options_html}</select>
+            </div>
+            <button type="submit" class="btn-pill btn-caramel" style="margin-top: 8px;">Continue</button>
+        </form>
+    </div>
+</div>
+"""
+
+
+def profile_modal_html(s_user: dict, course_options_html: str) -> str:
+    if not s_user:
+        return ""
+    cur_course = s_user["course"]
+    c_opts = course_options_html.replace(f'value="{esc(cur_course)}"', f'value="{esc(cur_course)}" selected')
+    return f"""
+<div class="modal" id="profileModal" onclick="if(event.target === this) closeModal('profileModal')">
+    <div class="modal-content">
+        <div class="modal-title">My Profile</div>
+        <div style="background:var(--bg-latte); border:1px solid var(--border-latte); border-radius:14px; padding:14px; margin-bottom:16px;">
+            <div style="font-family:Georgia,serif; font-size:1.1rem; font-weight:700;">{esc(s_user["display_name"])}</div>
+            <div class="helper-text" style="margin-top:4px;">Email: {esc(s_user["email"])}</div>
+            <div class="helper-text" style="margin-top:4px;">Course: {esc(s_user["course"])}</div>
+            <div class="helper-text" style="margin-top:4px;">Joined: {esc(s_user["created_at"] or "Today")}</div>
+        </div>
+        <form action="/user/profile" method="POST" onsubmit="showLoader()">
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" name="display_name" maxlength="60" value="{esc(s_user["display_name"])}" required>
+            </div>
+            <div class="form-group">
+                <label>Course</label>
+                <select name="course">{c_opts}</select>
+            </div>
+            <button type="submit" class="btn-pill btn-caramel" style="margin-top:6px;">Save Profile</button>
+        </form>
+        <form action="/user/logout" method="POST" style="margin-top:10px;">
+            <button type="submit" class="btn-pill" style="background:#BA1A1A;">Clear Session</button>
+        </form>
+    </div>
+</div>
+"""
+
+
+def admin_users_modal_html(users_rows) -> str:
+    if not users_rows:
+        rows_html = '<div class="helper-text" style="padding:12px 0;">No student profiles created yet.</div>'
+    else:
+        items = []
+        for uid, email, disp, course, created_at in users_rows:
+            items.append(
+                f'<div style="background:var(--bg-latte); border:1px solid var(--border-latte); border-radius:12px; padding:10px 12px; margin-bottom:8px;">'
+                f'<div style="font-weight:700; font-size:0.9rem;">{esc(disp)} <span style="font-weight:500; color:var(--text-muted);">(#{uid})</span></div>'
+                f'<div class="helper-text">Email: {esc(email)}</div>'
+                f'<div class="helper-text">Course: {esc(course)} • Joined: {esc(created_at or "—")}</div>'
+                f'</div>'
+            )
+        rows_html = "".join(items)
+    return f"""
+<div class="modal" id="adminUsersModal" onclick="if(event.target === this) closeModal('adminUsersModal')">
+    <div class="modal-content">
+        <div class="modal-title">Logged-In Users ({len(users_rows)})</div>
+        <div style="max-height:60vh; overflow-y:auto;">{rows_html}</div>
+    </div>
+</div>
+"""
+
+
+def login_modal_html() -> str:
+    return f"""
+<div class="modal" id="userLoginModal" onclick="if(event.target === this) closeModal('userLoginModal')">
+    <div class="modal-content">
+        <div class="modal-title">Sign in to DU Vault</div>
+        {login_panel_html()}
+    </div>
+</div>
+"""
+
+
+def gate_page_html(notice: str = "") -> str:
+    note = ""
+    if notice:
+        note = f'<div class="notice{" error" if notice.startswith("!") else ""}" style="margin-bottom:14px;">{esc(notice.lstrip("!")[:200])}</div>'
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
+<title>Sign in - DU PYQ Vault</title><link rel="icon" type="image/svg+xml" href="/icon.svg">
+<style>
+:root {{ --espresso:#1E1A17; --caramel:#A77A53; --bg-latte:#E8DDD1; --card-foam:#FBF8F5; --border-latte:#D8C7B6; --text-dark:#261E19; --text-muted:#7E6A5B; }}
+* {{ box-sizing: border-box; }}
+body {{ margin:0; font-family: Inter, system-ui, sans-serif; background: var(--bg-latte); color: var(--text-dark); min-height: 100vh; display:flex; align-items:center; justify-content:center; padding: 20px; }}
+.card {{ width:100%; max-width:420px; background: var(--card-foam); border:1px solid var(--border-latte); border-radius: 24px; padding: 28px 24px; box-shadow: 0 10px 30px rgba(30,26,23,0.12); }}
+.brand {{ display:flex; align-items:center; gap:12px; margin-bottom: 6px; }}
+.logo {{ width:46px; height:46px; border-radius:14px; background: var(--caramel); color:#FAF6F2; display:flex; align-items:center; justify-content:center; font-family: Georgia, serif; font-weight:bold; }}
+h1 {{ font-family: Georgia, serif; font-size:1.3rem; margin:0; }}
+.sub {{ color: var(--text-muted); font-size:.88rem; margin: 4px 0 18px; line-height:1.45; }}
+.btn-pill {{ display:inline-block; width:100%; text-align:center; padding:12px 0; background: var(--espresso); color:#FAF6F2; border:none; border-radius:22px; font-weight:600; font-size:.92rem; cursor:pointer; text-decoration:none; }}
+.btn-caramel {{ background: var(--caramel); }}
+.btn-pill:disabled {{ opacity:.6; cursor:wait; }}
+.notice {{ background:#EAF3E3; border:1px solid #B9D3A8; color:#2F5A1F; padding:10px 14px; border-radius:12px; font-size:.85rem; font-weight:600; }}
+.notice.error {{ background:#FBE9E7; border-color:#E6B8B0; color:#8A2A1D; }}
+details {{ margin-top: 18px; font-size:.82rem; color: var(--text-muted); }}
+details summary {{ cursor:pointer; }}
+details input {{ width:100%; padding:11px; margin-top:8px; border-radius:12px; border:1px solid var(--border-latte); background: var(--bg-latte); }}
+{AUTH_CSS}
+</style></head><body>
+<div class="card">
+    <div class="brand"><div class="logo">DU</div><h1>DU PYQ Vault</h1></div>
+    <p class="sub">Previous-year question papers for Delhi University students. Please sign in to continue.</p>
+    {note}
+    {login_panel_html()}
+    <details><summary>Admin login</summary>
+        <form action="/login" method="POST" style="margin-top:6px;">
+            <input type="password" name="password" placeholder="Admin password" required>
+            <button type="submit" class="btn-pill" style="margin-top:8px;">Authenticate</button>
+        </form>
+    </details>
+</div>
+<script>
+{AUTH_JS}
+</script></body></html>"""
+
+
+def gate_exempt(path: str) -> bool:
+    return path in GATE_EXEMPT or path.startswith("/auth/")
+
+
+def gate_response(request: Request):
+    path = request.url.path
+    if request.method in ("GET", "HEAD") and not path.startswith(("/view/", "/api/")):
+        return HTMLResponse(gate_page_html(request.query_params.get("notice", "")[:200]), headers={"Cache-Control": "no-store"})
+    if path.startswith("/view/"):
+        return Response("Please sign in to view papers.", status_code=401, headers={"Cache-Control": "no-store"})
+    return error_page(401, "Please sign in first.")
+
+
 CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
@@ -399,6 +928,8 @@ async def housekeeping(request: Request, call_next):
         if not same_origin(request):
             log.warning("BLOCKED cross-site POST %s from %s", path, request.headers.get("origin") or request.headers.get("referer"))
             return error_page(403, "This request did not come from this website, so it was blocked.")
+    if REQUIRE_LOGIN and not admin and not gate_exempt(path) and current_user(request) is None and current_simple_user(request) is None:
+        return gate_response(request)
     write = request.method == "POST" and admin
     if write:
         cache_clear()
@@ -422,7 +953,7 @@ async def housekeeping(request: Request, call_next):
         headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if headers.get("content-type", "").startswith("text/html"):
         headers.setdefault("Content-Security-Policy", CSP + ("; upgrade-insecure-requests" if COOKIE_SECURE else ""))
-        if admin or path == "/diag":
+        if admin or path == "/diag" or request.cookies.get(SIMPLE_USER_COOKIE):
             headers["Cache-Control"] = "private, no-store"
     if ms > 1500:
         log.warning("SLOW %s %s %.0fms", request.method, path, ms)
@@ -749,8 +1280,16 @@ def subject_gradient(name: str):
     return GRADIENTS[zlib.crc32(name.encode()) % len(GRADIENTS)]
 
 
-def icon_for(course: str, name: str) -> str:
-    custom = SUBJECT_STYLE.get((course, name), ("", ""))[0]
+def style_for(course: str, name: str, sem: str = ""):
+    if sem:
+        hit = SUBJECT_STYLE.get((course, sem, name))
+        if hit is not None:
+            return hit
+    return SUBJECT_STYLE.get((course, name), ("", ""))
+
+
+def icon_for(course: str, name: str, sem: str = "") -> str:
+    custom = style_for(course, name, sem)[0]
     return custom or subject_icon(name)
 
 
@@ -761,8 +1300,8 @@ def course_gradient(c: dict):
     return subject_gradient(c["name"])
 
 
-def gradient_for(course: str, name: str):
-    col = SUBJECT_STYLE.get((course, name), ("", ""))[1]
+def gradient_for(course: str, name: str, sem: str = ""):
+    col = style_for(course, name, sem)[1]
     if col.isdigit() and int(col) < len(GRADIENTS):
         return GRADIENTS[int(col)]
     return subject_gradient(name)
@@ -858,10 +1397,10 @@ def resolve_subject(course: str, sem: str, typed: str, text: str) -> str:
 
 def detect_course(lower: str) -> str:
     if kw_in(lower, ["botany", "plant", "archegoniate", "bryophyte", "pteridophyte", "gymnosperm",
-                     "angiosperm", "algae", "microbiology", "mycology", "phytopathology"]):
+                    "angiosperm", "algae", "microbiology", "mycology", "phytopathology"]):
         return "B.Sc (Hons) Botany"
     if kw_in(lower, ["zoology", "animal", "chordata", "non-chordata", "physiology",
-                     "developmental biology", "genetics", "evolution"]):
+                    "developmental biology", "genetics", "evolution"]):
         return "B.Sc (Hons) Zoology"
     if "life science" in lower or "life-science" in lower:
         return "B.Sc (prog) Life Sciences"
@@ -940,9 +1479,11 @@ def reload_curriculum(cursor):
     cursor.execute("SELECT course, semester, name, icon, color FROM du_subjects ORDER BY id")
     fresh, style = {}, {}
     for c, sm, n, ic, col in cursor.fetchall():
-        fresh.setdefault(c, {}).setdefault(sm, []).append(n)
+        sm_key = sm or "Sem 1"
+        fresh.setdefault(c, {}).setdefault(sm_key, []).append(n)
         if ic or col:
-            style[(c, n)] = (ic or "", col or "")
+            style[(c, sm_key, n)] = (ic or "", col or "")
+            style.setdefault((c, n), (ic or "", col or ""))
     CURRICULUM.clear()
     CURRICULUM.update(fresh)
     SUBJECT_STYLE.clear()
@@ -960,10 +1501,95 @@ def reload_courses(cursor):
 def ensure_subject(cursor, course: str, sem: str, name: str):
     if not name or name == UNSORTED:
         return
-    if any(name in names for names in CURRICULUM.get(course, {}).values()):
+    if name in CURRICULUM.get(course, {}).get(sem, []):
         return
-    cursor.execute("INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)", (course, sem, name))
+    cursor.execute(
+        "INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)",
+        (course, sem, name),
+    )
     reload_curriculum(cursor)
+
+
+def _migrate_subjects_table(cursor):
+    cursor.execute("PRAGMA table_info(du_subjects)")
+    cols = {row[1] for row in cursor.fetchall()}
+    if not cols:
+        cursor.execute("""
+            CREATE TABLE du_subjects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course TEXT NOT NULL,
+                semester TEXT NOT NULL,
+                name TEXT NOT NULL,
+                icon TEXT,
+                color TEXT,
+                UNIQUE(course, semester, name)
+            )
+        """)
+        return
+    has_sem = "semester" in cols
+    has_icon = "icon" in cols
+    has_color = "color" in cols
+    needs_rebuild = False
+    try:
+        idx_list = cursor.execute("PRAGMA index_list(du_subjects)").fetchall()
+        for idx in idx_list:
+            if idx[2]:
+                idx_cols = [c[2] for c in cursor.execute(f"PRAGMA index_info('{idx[1]}')").fetchall()]
+                if idx_cols == ["course", "name"]:
+                    needs_rebuild = True
+                    break
+    except Exception:
+        pass
+    if not has_sem or needs_rebuild:
+        sem_expr = "COALESCE(NULLIF(semester, ''), 'Sem 1')" if has_sem else "'Sem 1'"
+        icon_expr = "icon" if has_icon else "''"
+        color_expr = "color" if has_color else "''"
+        cursor.execute("ALTER TABLE du_subjects RENAME TO du_subjects_old")
+        cursor.execute("""
+            CREATE TABLE du_subjects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course TEXT NOT NULL,
+                semester TEXT NOT NULL,
+                name TEXT NOT NULL,
+                icon TEXT,
+                color TEXT,
+                UNIQUE(course, semester, name)
+            )
+        """)
+        cursor.execute(f"""
+            INSERT OR IGNORE INTO du_subjects (course, semester, name, icon, color)
+            SELECT course, {sem_expr}, name, {icon_expr}, {color_expr}
+            FROM du_subjects_old
+            ORDER BY id
+        """)
+        cursor.execute("DROP TABLE du_subjects_old")
+    else:
+        for col in ("icon", "color"):
+            if col not in cols:
+                try:
+                    cursor.execute(f"ALTER TABLE du_subjects ADD COLUMN {col} TEXT")
+                except Exception:
+                    pass
+
+
+def _migrate_profiles_table(cursor):
+    cursor.execute("PRAGMA table_info(du_profiles)")
+    cols = {row[1] for row in cursor.fetchall()}
+    if not cols:
+        cursor.execute("""
+            CREATE TABLE du_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                course TEXT DEFAULT 'B.Sc (Hons) Botany',
+                created_at TEXT
+            )
+        """)
+        return
+    if "email" not in cols:
+        cursor.execute("ALTER TABLE du_profiles ADD COLUMN email TEXT")
+        cursor.execute("UPDATE du_profiles SET email = COALESCE(NULLIF(email, ''), 'user_' || id || '@du.local') WHERE email IS NULL OR email = ''")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_du_profiles_email_ci ON du_profiles (LOWER(email))")
 
 
 def init_db():
@@ -989,28 +1615,17 @@ def init_db():
         conn.commit()
     except Exception:
         pass
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS du_subjects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            course TEXT NOT NULL,
-            semester TEXT NOT NULL,
-            name TEXT NOT NULL,
-            UNIQUE(course, name)
-        )
-    """)
+    _migrate_subjects_table(cursor)
     conn.commit()
-    for col in ("icon", "color"):
-        try:
-            cursor.execute(f"ALTER TABLE du_subjects ADD COLUMN {col} TEXT")
-            conn.commit()
-        except Exception:
-            pass
     cursor.execute("SELECT COUNT(*) FROM du_subjects")
     if cursor.fetchone()[0] == 0:
         for c, sems in CURRICULUM_SEED.items():
             for sm, names in sems.items():
                 for n in names:
-                    cursor.execute("INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)", (c, sm, n))
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)",
+                        (c, sm, n),
+                    )
         conn.commit()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS du_courses (
@@ -1057,14 +1672,30 @@ def init_db():
         )
     """)
     cursor.execute("INSERT OR IGNORE INTO du_settings (key, val) VALUES ('icon_size', '48')")
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS du_users (
+            id TEXT PRIMARY KEY,
+            email TEXT,
+            phone TEXT,
+            name TEXT,
+            provider TEXT,
+            created_at TEXT,
+            last_login TEXT,
+            logins INTEGER DEFAULT 1
+        )
+    """)
+    _migrate_profiles_table(cursor)
     conn.commit()
     cursor.execute(
-        "SELECT course, subject, MIN(semester) FROM du_resources "
-        "WHERE subject IS NOT NULL AND subject != '' AND subject != ? GROUP BY course, subject",
+        "SELECT course, subject, COALESCE(NULLIF(semester, ''), 'Sem 1') FROM du_resources "
+        "WHERE subject IS NOT NULL AND subject != '' AND subject != ? GROUP BY course, semester, subject",
         (UNSORTED,),
     )
     for c, subj, sm in cursor.fetchall():
-        cursor.execute("INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)", (c, sm, subj))
+        cursor.execute(
+            "INSERT OR IGNORE INTO du_subjects (course, semester, name) VALUES (?, ?, ?)",
+            (c, sm, subj),
+        )
     conn.commit()
     reload_curriculum(cursor)
     cursor.execute("SELECT id, title, course, semester FROM du_resources WHERE subject IS NULL OR subject = ''")
@@ -1112,7 +1743,7 @@ PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" 
   <text x="256" y="365" font-family="sans-serif" font-size="34" letter-spacing="4" font-weight="bold" fill="#1E1A17" text-anchor="middle">VAULT</text>
 </svg>"""
 
-SERVICE_WORKER_JS = """const CACHE_NAME = 'du-vault-cache-v22';
+SERVICE_WORKER_JS = """const CACHE_NAME = 'du-vault-cache-v23';
 const PRECACHE = [
   '/manifest.json',
   '/icon.svg',
@@ -1156,7 +1787,7 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (req.headers.has('range') || url.pathname.startsWith('/view/') || url.pathname === '/diag') return;
+  if (req.headers.has('range') || url.pathname.startsWith('/view/') || url.pathname.startsWith('/auth/') || url.pathname === '/diag') return;
   if (req.mode === 'navigate') {
     e.respondWith(handleNavigation(req, url));
     return;
@@ -1294,10 +1925,10 @@ div[style*="z-index"] [style*="fixed"] a[href*="render.com"] {
 header {
     background: var(--espresso); color: #FAF6F2; padding: 14px 24px;
     position: sticky; top: 0; z-index: 50;
-    display: flex; align-items: center; justify-content: space-between;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .brand-title { font-family: 'Georgia', serif; font-size: 1.25rem; font-weight: bold; letter-spacing: 0.5px; text-decoration: none; color: #FAF6F2; }
-.brand-right { display: flex; align-items: center; gap: 16px; }
+.brand-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 .founder-tag { font-family: 'Georgia', serif; font-size: 0.9rem; color: #FAF6F2; text-align: right; line-height: 1.2; }
 .founder-tag span.founder-name { color: var(--caramel); font-weight: 700; font-size: 0.95rem; }
 .college-subtag { font-size: 0.52rem; color: #BFA898; font-family: 'Inter', sans-serif; text-transform: uppercase; letter-spacing: 0.5px; display: block; }
@@ -1375,6 +2006,16 @@ header {
 .color-opt.sel { border-color: var(--espresso); box-shadow: inset 0 0 0 2px #fff; }
 .notice { background: #EAF3E3; border: 1px solid #B9D3A8; color: #2F5A1F; padding: 10px 14px; border-radius: 12px; font-size: 0.85rem; font-weight: 600; margin-bottom: 12px; }
 .notice.error { background: #FBE9E7; border-color: #E6B8B0; color: #8A2A1D; }
+.bulk-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--card-foam); border: 1px solid var(--border-latte); border-radius: 14px; padding: 10px 14px; margin-bottom: 12px; font-size: 0.85rem; font-weight: 600; }
+.bulk-bar #selCount { color: var(--text-muted); }
+.bulk-bar form { margin: 0; }
+.bulk-del, .bulk-all { background: #BA1A1A; color: #fff; border: none; border-radius: 12px; padding: 8px 14px; font-weight: 700; font-size: 0.82rem; cursor: pointer; }
+.bulk-all { background: transparent; color: #BA1A1A; border: 1px solid #BA1A1A; }
+.bulk-del:disabled { opacity: 0.35; cursor: not-allowed; }
+.pick { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.pick input { width: 18px; height: 18px; accent-color: var(--caramel); cursor: pointer; }
+.user-chip { color: #FAF6F2; background: rgba(167,122,83,0.25); border: 1px solid rgba(167,122,83,0.5); border-radius: 12px; padding: 4px 10px; font-size: 0.75rem; font-weight: 600; cursor: pointer; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+{auth_css}
 .search-box input { width: 100%; padding: 12px 20px; border-radius: 25px; border: 1px solid var(--border-latte); background: var(--card-foam); font-size: 0.95rem; outline: none; margin-bottom: 12px; }
 .filters { display: flex; gap: 10px; margin-bottom: 16px; }
 select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var(--border-latte); background: var(--card-foam); font-size: 0.88rem; outline: none; }
@@ -1402,6 +2043,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 #pdfViewerModal { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: #14110E; z-index: 99999; flex-direction: column; }
 #pdfViewerModal.active { display: flex; }
 .pdf-viewer-header { background: var(--espresso); color: #FAF6F2; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid rgba(255,255,255,0.1); gap: 12px; }
+#pdfViewerModal.chrome-hidden .pdf-viewer-header { display: none; }
 .pdf-viewer-title { font-family: 'Georgia', serif; font-size: 0.95rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
 .pdf-toolbar { display: flex; align-items: center; gap: 10px; }
 .zoom-controls { display: flex; background: rgba(255,255,255,0.08); border-radius: 14px; padding: 2px; border: 1px solid rgba(255,255,255,0.15); }
@@ -1410,9 +2052,14 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 .zoom-btn:active { background: var(--caramel); }
 .zoom-level-text { color: #D8C7B6; font-size: 0.78rem; font-weight: 600; padding: 6px 8px; display: flex; align-items: center; min-width: 48px; justify-content: center; }
 .pdf-close-btn { background: var(--caramel); color: #FAF6F2; border: none; padding: 7px 15px; border-radius: 12px; font-size: 0.82rem; font-weight: 700; cursor: pointer; }
+.pdf-restore-btn { display: none; position: fixed; top: 14px; right: 14px; z-index: 100000; background: rgba(30,26,23,0.72); color: #FAF6F2; border: 1px solid rgba(255,255,255,0.22); padding: 7px 12px; border-radius: 12px; font-size: 0.78rem; font-weight: 700; cursor: pointer; }
+#pdfViewerModal.chrome-hidden .pdf-restore-btn { display: inline-block; }
 #pdf-scroll-container { flex: 1; overflow: auto; background: #1E1A17; display: flex; flex-direction: column; align-items: center; padding: 20px 10px 50px 10px; -webkit-overflow-scrolling: touch; user-select: none; -webkit-user-select: none; }
+#pdfViewerModal.chrome-hidden #pdf-scroll-container { padding: 0; background: #14110E; }
 .pdf-canvas-wrap { flex: 0 0 auto; margin: 0 auto 16px auto; box-shadow: 0 4px 20px rgba(0,0,0,0.6); border-radius: 4px; background: #FFFFFF; line-height: 0; }
+#pdfViewerModal.chrome-hidden .pdf-canvas-wrap { margin: 0 auto; border-radius: 0; box-shadow: none; }
 .pdf-page-canvas { display: block; border-radius: 4px; pointer-events: none; }
+#pdfViewerModal.chrome-hidden .pdf-page-canvas { border-radius: 0; }
 .pdf-spinner { width: 44px; height: 44px; border: 3px solid rgba(167, 122, 83, 0.25); border-top: 3px solid var(--caramel); border-radius: 50%; animation: spinRing 0.9s linear infinite; margin-bottom: 14px; }
 @media (max-width: 480px) {
     .subject-grid { grid-template-columns: repeat(2, 1fr); }
@@ -1452,8 +2099,10 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 {fab_controls}
 {bg_modal}
 {icon_size_modal}
+{simple_user_modal}
+{admin_users_modal}
 <datalist id="subjectList">{subject_datalist}</datalist>
-<div id="pdfViewerModal">
+<div id="pdfViewerModal" class="chrome-hidden">
     <div class="pdf-viewer-header">
         <div class="pdf-viewer-title" id="pdfModalTitle">Viewing Paper</div>
         <div class="pdf-toolbar">
@@ -1463,15 +2112,17 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
                 <button class="zoom-btn" onclick="adjustZoom(0.25)" title="Zoom In">+</button>
                 <button class="zoom-btn" onclick="resetZoom()" title="Fit to Screen" style="border-left: 1px solid rgba(255,255,255,0.15);">⟲</button>
             </div>
+            <button class="zoom-btn" onclick="togglePdfChrome()" title="Hide Bar">⛶</button>
             <button class="pdf-close-btn" onclick="closePdfViewer()">✕ Back to List</button>
         </div>
     </div>
-    <div id="pdf-scroll-container" oncontextmenu="return false;"></div>
+    <button type="button" class="pdf-restore-btn" onclick="togglePdfChrome()">☰ Controls</button>
+    <div id="pdf-scroll-container" oncontextmenu="return false;" onclick="if(event.target === this) togglePdfChrome()"></div>
 </div>
 <div class="modal" id="uploadModal" onclick="if(event.target === this) closeModal('uploadModal')">
     <div class="modal-content">
         <div class="modal-title">Batch Upload PDFs</div>
-        <form action="/upload" method="POST" enctype="multipart/form-data" onsubmit="showLoader()">
+        <form action="/upload" method="POST" enctype="multipart/form-data" onsubmit="return submitUpload(this)">
             <div class="form-group">
                 <label>Course Categorization</label>
                 <select name="course">
@@ -1501,8 +2152,10 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
             <div class="form-group">
                 <label>Select All PDF Files</label>
                 <input type="file" name="files" accept="application/pdf" multiple required>
+                <div class="helper-text">Up to {max_upload_files} PDFs at a time, 25 MB each. They are sent in small batches automatically.</div>
             </div>
             <button type="submit" class="btn-pill" style="margin-top: 10px;">Upload Entire Batch</button>
+            <div id="uploadStatus" class="helper-text" style="margin-top:8px; font-weight:600;"></div>
         </form>
     </div>
 </div>
@@ -1558,6 +2211,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         <form action="/subject/edit" method="POST" onsubmit="showLoader()">
             <input type="hidden" name="course" id="se_course">
             <input type="hidden" name="old_name" id="se_old">
+            <input type="hidden" name="old_sem" id="se_old_sem">
             <div class="form-group"><label>Subject name</label><input type="text" name="new_name" id="se_name" maxlength="80" required></div>
             <div class="form-group"><label>Semester</label><select name="sem" id="se_sem">{upload_sem_options}</select></div>
             <div class="form-group"><label>Icon <span style="font-weight:400;color:var(--text-muted);">(empty = automatic)</span></label>
@@ -1599,6 +2253,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         </form>
     </div>
 </div>
+{user_login_modal}
 <div class="modal" id="loginModal" onclick="if(event.target === this) closeModal('loginModal')">
     <div class="modal-content">
         <div class="modal-title">Host Admin Access</div>
@@ -1644,11 +2299,9 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
     }
     document.addEventListener('DOMContentLoaded', () => { setTimeout(hideLoader, 60); });
     window.addEventListener('load', hideLoader);
-
     window.addEventListener('pageshow', (event) => {
         if (event.persisted) { hideLoader(); }
     });
-
     document.addEventListener('DOMContentLoaded', () => {
         const triggers = document.querySelectorAll('a.folder-card, a.back-folder-btn, a.subject-card, .crumbs a');
         triggers.forEach(el => {
@@ -1659,10 +2312,22 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
     });
     let activePdfDoc = null;
     let currentZoomMultiplier = 1.0;
+    function togglePdfChrome(forceHidden) {
+        const viewer = document.getElementById('pdfViewerModal');
+        if (!viewer) return;
+        if (typeof forceHidden === 'boolean') {
+            viewer.classList.toggle('chrome-hidden', forceHidden);
+        } else {
+            viewer.classList.toggle('chrome-hidden');
+        }
+        if (activePdfDoc) { renderPdfPages(); }
+    }
     async function openPdfViewer(url, title) {
         document.getElementById('pdfModalTitle').innerText = title;
         currentZoomMultiplier = 1.0;
         updateZoomDisplay();
+        const viewer = document.getElementById('pdfViewerModal');
+        viewer.classList.add('chrome-hidden');
         const container = document.getElementById('pdf-scroll-container');
         container.innerHTML = `
             <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; margin-top: 80px; color: #FAF6F2;">
@@ -1670,7 +2335,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
                 <div style="font-size: 0.88rem; letter-spacing: 0.5px;">Loading Document...</div>
             </div>
         `;
-        document.getElementById('pdfViewerModal').classList.add('active');
+        viewer.classList.add('active');
         history.pushState({ pdfOpen: true }, '');
         try {
             await loadPdfJs();
@@ -1692,10 +2357,12 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         if (!activePdfDoc) return;
         const token = ++renderToken;
         if (pdfObserver) { pdfObserver.disconnect(); pdfObserver = null; }
+        const viewer = document.getElementById('pdfViewerModal');
+        const fullBleed = viewer && viewer.classList.contains('chrome-hidden');
         const container = document.getElementById('pdf-scroll-container');
         container.innerHTML = '';
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const availableWidth = Math.min(window.innerWidth - 32, 950);
+        const availableWidth = fullBleed ? window.innerWidth : Math.min(window.innerWidth - 32, 950);
         const cssScaleFor = (page) => (availableWidth / page.getViewport({ scale: 1.0 }).width) * currentZoomMultiplier;
         const first = await activePdfDoc.getPage(1);
         if (token !== renderToken) return;
@@ -1775,6 +2442,42 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         document.getElementById('edit_year').value = d.year;
         openModal('editModal');
     }
+    const MAX_UPLOAD_FILES = {max_upload_files};
+{auth_js}
+    async function submitUpload(form) {
+        const files = Array.from(form.querySelector('input[type=file]').files);
+        if (!files.length) { return true; }
+        if (files.length > MAX_UPLOAD_FILES) { alert('You can upload at most ' + MAX_UPLOAD_FILES + ' PDFs at a time.'); return false; }
+        const btn = form.querySelector('button[type=submit]');
+        const status = document.getElementById('uploadStatus');
+        btn.disabled = true;
+        let added = 0, redirect = '/';
+        const skipped = [];
+        const batch = 8;
+        for (let i = 0; i < files.length; i += batch) {
+            const fd = new FormData();
+            ['course', 'sem', 'year', 'subject'].forEach(n => fd.append(n, form.elements[n].value));
+            files.slice(i, i + batch).forEach(f => fd.append('files', f));
+            status.textContent = 'Uploading ' + Math.min(i + batch, files.length) + ' of ' + files.length + '...';
+            let data;
+            try {
+                const r = await fetch('/upload', { method: 'POST', body: fd, headers: { 'Accept': 'application/json' }, credentials: 'same-origin' });
+                data = await r.json();
+                if (!r.ok || !data.ok) { throw new Error(data.error || 'Upload failed'); }
+            } catch (err) {
+                status.textContent = 'Stopped after ' + added + ' file(s): ' + (err.message || 'upload failed') + '. Nothing else was lost.';
+                btn.disabled = false;
+                return false;
+            }
+            added += data.added;
+            data.skipped.forEach(x => skipped.push(x));
+            if (data.redirect) { redirect = data.redirect; }
+        }
+        let note = 'Uploaded ' + added + ' paper' + (added === 1 ? '' : 's') + '.';
+        if (skipped.length) { note += ' Skipped: ' + skipped.join(', '); }
+        window.location.href = redirect + (redirect.indexOf('?') >= 0 ? '&' : '?') + 'notice=' + encodeURIComponent(note.slice(0, 180));
+        return false;
+    }
     const GRADS = {gradients_json};
     const ICONS = {icons_json};
     function svgIcon(key, size) {
@@ -1832,6 +2535,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         const d = btn.dataset;
         document.getElementById('se_course').value = d.course;
         document.getElementById('se_old').value = d.name;
+        document.getElementById('se_old_sem').value = d.sem;
         document.getElementById('se_name').value = d.name;
         document.getElementById('se_sem').value = d.sem;
         setPicker('se', d.icon, d.color);
@@ -1853,8 +2557,39 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
         const term = query.toLowerCase().trim();
         document.querySelectorAll('.card-item').forEach(card => {
             const text = card.getAttribute('data-search-text') || '';
-            card.style.display = text.includes(term) ? 'flex' : 'none';
+            const show = text.includes(term);
+            card.style.display = show ? 'flex' : 'none';
+            const box = card.querySelector('.sel-box');
+            if (box && !show) { box.checked = false; }
         });
+        if (typeof updateSel === 'function') { updateSel(); }
+    }
+    function visibleBoxes() {
+        return Array.from(document.querySelectorAll('.sel-box')).filter(b => b.closest('.card-item').style.display !== 'none');
+    }
+    function updateSel() {
+        const n = document.querySelectorAll('.sel-box:checked').length;
+        const vis = visibleBoxes();
+        const all = document.getElementById('selAll');
+        const cnt = document.getElementById('selCount');
+        const btn = document.getElementById('bulkBtn');
+        if (cnt) { cnt.textContent = n + ' selected'; }
+        if (btn) { btn.disabled = n === 0; }
+        if (all) { all.checked = vis.length > 0 && vis.every(b => b.checked); }
+    }
+    function toggleAll(on) {
+        visibleBoxes().forEach(b => { b.checked = on; });
+        updateSel();
+    }
+    function confirmBulk() {
+        const n = document.querySelectorAll('.sel-box:checked').length;
+        return n > 0 && confirm('Permanently delete ' + n + ' selected paper' + (n === 1 ? '' : 's') + '? This cannot be undone.');
+    }
+    function confirmDeleteAll(form) {
+        const typed = prompt('This permanently deletes ALL ' + form.dataset.count + ' papers in "' + form.dataset.label + '".\\n\\nType DELETE to confirm.');
+        if (typed !== 'DELETE') { return false; }
+        form.querySelector('[name=confirm]').value = 'DELETE';
+        return true;
     }
     if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
@@ -1868,21 +2603,23 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 
 
 def subject_card_html(course: str, name: str, count: int, admin: bool = False, sem: str = "") -> str:
-    card = _subject_card_core(course, name, count)
+    card = _subject_card_core(course, name, count, sem)
     if not admin:
         return card
+    st = style_for(course, name, sem)
     return f"""
     <div class="subject-wrap">
         {card}
         <div class="subject-admin">
             <button type="button" class="sub-btn" title="Rename / move to another semester"
                 data-course="{esc(course)}" data-name="{esc(name)}" data-sem="{esc(sem)}"
-                data-icon="{esc(SUBJECT_STYLE.get((course, name), ("", ""))[0])}"
-                data-color="{esc(SUBJECT_STYLE.get((course, name), ("", ""))[1])}"
+                data-icon="{esc(st[0])}"
+                data-color="{esc(st[1])}"
                 onclick="openSubjectModal(this)">✎</button>
             <form action="/subject/delete" method="POST"
                 onsubmit="return confirm('Delete this subject folder? Its papers are kept and moved to Unsorted.');">
                 <input type="hidden" name="course" value="{esc(course)}">
+                <input type="hidden" name="sem" value="{esc(sem)}">
                 <input type="hidden" name="name" value="{esc(name)}">
                 <button type="submit" class="sub-btn danger" title="Delete subject">✕</button>
             </form>
@@ -1891,13 +2628,13 @@ def subject_card_html(course: str, name: str, count: int, admin: bool = False, s
     """
 
 
-def _subject_card_core(course: str, name: str, count: int) -> str:
-    g1, g2 = gradient_for(course, name)
-    href = f"/?course={urlq(course)}&subject={urlq(name)}"
+def _subject_card_core(course: str, name: str, count: int, sem: str = "") -> str:
+    g1, g2 = gradient_for(course, name, sem)
+    href = f"/?course={urlq(course)}&subject={urlq(name)}" + (f"&sem={urlq(sem)}" if sem else "")
     label = "paper" if count == 1 else "papers"
     return f"""
     <a href="{esc(href)}" class="subject-card" style="--g1:{g1};--g2:{g2}">
-        <div class="subject-icon"><span>{icon_svg(icon_for(course, name))}</span></div>
+        <div class="subject-icon"><span>{icon_svg(icon_for(course, name, sem))}</span></div>
         <div class="subject-title">{esc(name)}</div>
         <div class="subject-count">{count} {label}</div>
     </a>
@@ -1935,7 +2672,7 @@ def course_card_html(c: dict, count: int, admin: bool) -> str:
     """
 
 
-def crumbs_html(course: str, subject: str, q: str) -> str:
+def crumbs_html(course: str, subject: str, q: str, sem: str = "") -> str:
     parts = ['<a href="/">Home</a>']
     if course:
         tile = course_tile(course)
@@ -1945,6 +2682,8 @@ def crumbs_html(course: str, subject: str, q: str) -> str:
         else:
             parts.append(f"<span>{esc(label)}</span>")
     if subject:
+        if sem and sem != "All Semesters":
+            parts.append(f"<span>{esc(sem)}</span>")
         parts.append(f"<span>{esc(subject)}</span>")
     elif q:
         parts.append(f"<span>Search: {esc(q)}</span>")
@@ -1956,19 +2695,22 @@ def index(request: Request, q: str = "", course: str = "", sem: str = "All Semes
     q, course, subject, sem, year, notice = q[:100], course[:120], subject[:120], sem[:20], year[:20], notice[:200]
     admin = is_admin(request)
     ensure_snapshot()
-    if admin or notice:
-        return HTMLResponse(content=render_index(admin, q, course, sem, subject, notice, year))
-    page = cached(("html", q, course, sem, subject, year), lambda: render_index(False, q, course, sem, subject, "", year))
+    user = current_user(request) if SUPABASE_ON else None
+    s_user = current_simple_user(request)
+    if admin or notice or user or s_user:
+        return HTMLResponse(content=render_index(admin, q, course, sem, subject, notice, year, user, s_user))
+    page = cached(("html", q, course, sem, subject, year), lambda: render_index(False, q, course, sem, subject, "", year, None, None))
     return HTMLResponse(content=page)
 
 
-def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notice: str, year: str) -> str:
+def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notice: str, year: str, user=None, s_user=None) -> str:
     q = q.strip()
     ensure_snapshot()
     main_view_content = ""
     bg_layer = ""
     bg_modal = ""
     icon_size_modal = ""
+    admin_users_modal = ""
 
     icon_box_size = int(SNAP.get("icon_size") or 48)
     icon_svg_size = max(16, int(icon_box_size * 0.48))
@@ -1999,6 +2741,8 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
                 'onclick="openModal(\'bgModal\')">🖼 Background</button>'
                 '<button type="button" class="back-folder-btn" style="border:none;cursor:pointer;" '
                 'onclick="openModal(\'iconSizeModal\')">📐 Icon Size</button>'
+                '<button type="button" class="back-folder-btn" style="border:none;cursor:pointer;background:var(--caramel);" '
+                'onclick="openModal(\'adminUsersModal\')">👥 Users</button>'
             )
             icon_size_modal = f"""
             <div class="modal" id="iconSizeModal" onclick="if(event.target === this) closeModal('iconSizeModal')">
@@ -2062,15 +2806,16 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     elif course and not subject and not q:
         rows = snap_subcounts(course)
         seeded = CURRICULUM.get(course, {})
-        seeded_names = {n for names in seeded.values() for n in names}
         sub_counts, extra = {}, {}
         for subj, sm, n in rows:
             subj = subj or UNSORTED
-            sub_counts[subj] = sub_counts.get(subj, 0) + n
-            if subj not in seeded_names and subj != UNSORTED:
-                extra.setdefault(sm, [])
-                if subj not in extra[sm]:
-                    extra[sm].append(subj)
+            sm_key = sm or "Sem 1"
+            sub_counts[(sm_key, subj)] = sub_counts.get((sm_key, subj), 0) + n
+            seeded_in_sem = seeded.get(sm_key, [])
+            if subj not in seeded_in_sem and subj != UNSORTED:
+                extra.setdefault(sm_key, [])
+                if subj not in extra[sm_key]:
+                    extra[sm_key].append(subj)
 
         tile = course_tile(course)
         icon = icon_svg(tile["icon"], 26) if tile else icon_svg("folder", 26)
@@ -2087,10 +2832,19 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
             f'title="Move Unsorted papers into matching subjects">🔄 Re-sort</button></form>'
             if admin else ""
         )
+        course_total = sum(r[2] for r in rows)
+        purge_btn = (
+            f'<form action="/delete-all" method="POST" style="margin:0;" data-count="{course_total}" data-label="{esc(label)}" '
+            f'onsubmit="return confirmDeleteAll(this)">'
+            f'<input type="hidden" name="course" value="{esc(course)}"><input type="hidden" name="subject" value="">'
+            f'<input type="hidden" name="confirm" value="">'
+            f'<button type="submit" class="back-folder-btn" style="border:none;cursor:pointer;background:#BA1A1A;">🗑 Delete all papers</button></form>'
+            if admin and course_total else ""
+        )
         header_bar = f"""
         <div class="folder-header-bar">
             <div class="folder-header-title"><span>{icon}</span><span>{esc(label)}</span></div>
-            <div style="display:flex; gap:8px; align-items:center;">{add_btn}{rescan_btn}<a href="/" class="back-folder-btn">← All Courses</a></div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">{add_btn}{rescan_btn}{purge_btn}<a href="/" class="back-folder-btn">← All Courses</a></div>
         </div>
         """
         search_form = f"""
@@ -2100,16 +2854,21 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
         </form>
         """
         sections = ""
-        for sem_label in SEMESTERS[1:]:
-            names = seeded.get(sem_label, []) + extra.get(sem_label, [])
+        all_sems = sorted(
+            set(SEMESTERS[1:]) | set(seeded.keys()) | set(extra.keys()),
+            key=lambda s: (sem_rank(s), s.lower()),
+        )
+        for sem_label in all_sems:
+            names = list(dict.fromkeys((seeded.get(sem_label, []) + extra.get(sem_label, []))))
             if not names:
                 continue
-            cards = "".join(subject_card_html(course, n, sub_counts.get(n, 0), admin, sem_label) for n in names)
+            cards = "".join(subject_card_html(course, n, sub_counts.get((sem_label, n), 0), admin, sem_label) for n in names)
             sections += f'<div class="sem-heading">{esc(sem_label.replace("Sem", "Semester"))}</div><div class="subject-grid">{cards}</div>'
-        if sub_counts.get(UNSORTED):
+        unsorted_total = sum(cnt for (_, subj), cnt in sub_counts.items() if subj == UNSORTED)
+        if unsorted_total:
             sections += (
                 '<div class="sem-heading">Not sorted yet</div><div class="subject-grid">'
-                + subject_card_html(course, UNSORTED, sub_counts[UNSORTED])
+                + subject_card_html(course, UNSORTED, unsorted_total)
                 + "</div>"
             )
         if not sections:
@@ -2121,7 +2880,7 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
 
         tile = course_tile(course)
         if subject:
-            folder_icon = icon_svg(icon_for(course, subject), 26)
+            folder_icon = icon_svg(icon_for(course, subject, sem), 26)
             folder_display_name = subject
             back_href = f"/?course={urlq(course)}" if course else "/"
             back_label = "← Subjects" if course else "← All Folders"
@@ -2137,7 +2896,7 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
         </div>
         """
         if subject:
-            year_rows = [(y,) for y in snap_years(course, subject)]
+            year_rows = [(y,) for y in snap_years(course, subject, sem)]
             years = sorted(
                 {r[0] for r in year_rows if r[0]},
                 key=lambda v: (not v.isdigit(), -int(v) if v.isdigit() else 0, v),
@@ -2145,7 +2904,13 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
             year_options = '<option value="All Years">All Years</option>' + "".join(
                 f'<option value="{esc(v)}" {"selected" if v == year else ""}>{esc(v)}</option>' for v in years
             )
-            filter_select = f'<select name="year" onchange="this.form.submit()">{year_options}</select>'
+            sem_options = "".join(
+                f'<option value="{esc(s)}" {"selected" if s == sem else ""}>{esc(s)}</option>' for s in SEMESTERS
+            )
+            filter_select = (
+                f'<select name="sem" onchange="this.form.submit()">{sem_options}</select>'
+                f'<select name="year" onchange="this.form.submit()">{year_options}</select>'
+            )
             search_placeholder = f"🔍 Search in {subject}..."
         else:
             sem_options = "".join(
@@ -2193,12 +2958,17 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
                         </form>
                     </div>
                     """
+                pick_box = (
+                    f'<label class="pick"><input type="checkbox" class="sel-box" name="ids" value="{item_id}" '
+                    f'form="bulkForm" onchange="updateSel()" aria-label="Select this paper"></label>'
+                    if admin else ""
+                )
                 search_data = esc(f"{title} {c} {s} {y or ''} {subj}".lower())
                 cards_html += f"""
                 <div class="card card-item" data-search-text="{search_data}">
                     <div>
                         <div class="card-top">
-                            <span class="badge">{esc(subj if not subject else c)}</span>
+                            <span style="display:flex; align-items:center; gap:8px; min-width:0;">{pick_box}<span class="badge">{esc(subj if not subject else c)}</span></span>
                             {admin_opts}
                         </div>
                         <div class="card-title">{esc(title)}</div>
@@ -2208,8 +2978,37 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
                 </div>
                 """
             cards_html += "</div>"
+        bulk_bar = ""
+        if admin and records:
+            purge_subject = ""
+            if subject:
+                subject_total = len([
+                    r for r in SNAP["papers"]
+                    if r[2] == course
+                    and (r[8] or UNSORTED) == subject
+                    and (not sem or sem == "All Semesters" or r[3] == sem)
+                ])
+                purge_subject = (
+                    f'<form action="/delete-all" method="POST" style="margin:0;" data-count="{subject_total}" '
+                    f'data-label="{esc(subject)}" onsubmit="return confirmDeleteAll(this)">'
+                    f'<input type="hidden" name="course" value="{esc(course)}">'
+                    f'<input type="hidden" name="subject" value="{esc(subject)}">'
+                    f'<input type="hidden" name="sem" value="{esc(sem if sem != "All Semesters" else "")}">'
+                    f'<input type="hidden" name="confirm" value="">'
+                    f'<button type="submit" class="bulk-all">🗑 Delete all {subject_total} in this subject</button></form>'
+                )
+            bulk_bar = f"""
+            <div class="bulk-bar">
+                <label class="pick"><input type="checkbox" id="selAll" onchange="toggleAll(this.checked)"> Select all</label>
+                <span id="selCount">0 selected</span>
+                <form id="bulkForm" action="/delete-bulk" method="POST" style="margin:0;" onsubmit="return confirmBulk()">
+                    <button type="submit" class="bulk-del" id="bulkBtn" disabled>🗑 Delete selected</button>
+                </form>
+                {purge_subject}
+            </div>
+            """
         main_view_content = (
-            crumbs_html(course, subject, q) + header_bar + search_filter_form + f'<div id="cards-container">{cards_html}</div>'
+            crumbs_html(course, subject, q, sem) + header_bar + search_filter_form + bulk_bar + f'<div id="cards-container">{cards_html}</div>'
         )
 
     if notice:
@@ -2225,8 +3024,9 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     up_course_opts = "".join(f'<option value="{esc(c)}">{esc(c)}</option>' for c in course_names())
     up_sem_opts = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in SEMESTERS[1:])
     if admin:
+        admin_users_modal = admin_users_modal_html(all_simple_users())
         admin_header_btn = '<form action="/logout" method="POST" style="margin:0;"><button type="submit" class="admin-lock-btn">Logout</button></form>'
-        admin_banner_html = f'<div class="admin-banner"><span>⚡ Host Controls Unlocked</span><span><a onclick="openModal(\'iconSizeModal\')" style="cursor:pointer;">📐 Icon Size ({icon_box_size}px)</a> &nbsp;&nbsp; <a href="/diag">Speed check</a> &nbsp;&nbsp; <form action="/logout" method="POST"><button type="submit">Lock</button></form></span></div>'
+        admin_banner_html = f'<div class="admin-banner"><span>⚡ Host Controls Unlocked</span><span><a onclick="openModal(\'adminUsersModal\')" style="cursor:pointer;">👥 Logged-In Users</a> &nbsp;&nbsp; <a onclick="openModal(\'iconSizeModal\')" style="cursor:pointer;">📐 Icon Size ({icon_box_size}px)</a> &nbsp;&nbsp; <a href="/diag">Speed check</a> &nbsp;&nbsp; <form action="/logout" method="POST"><button type="submit">Lock</button></form></span></div>'
         fab_controls = """
         <div class="fab-bar">
             <button class="fab" onclick="openModal('uploadModal')">📤 Batch Upload</button>
@@ -2235,6 +3035,24 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
         """
     else:
         admin_header_btn = '<button onclick="openModal(\'loginModal\')" class="admin-lock-btn">Admin</button>'
+        if s_user:
+            admin_header_btn = (
+                f'<button type="button" onclick="openModal(\'profileModal\')" class="user-chip">👤 {esc(s_user["display_name"])}</button>'
+                + admin_header_btn
+            )
+        else:
+            admin_header_btn = (
+                '<button type="button" onclick="openModal(\'simpleAuthModal\')" class="admin-lock-btn login-cta">Login / Profile</button>'
+                + admin_header_btn
+            )
+        if SUPABASE_ON and user:
+            admin_header_btn = (
+                '<form action="/logout-user" method="POST" style="margin:0; display:flex; align-items:center; gap:8px;">'
+                f'<span class="user-chip">👤 {esc(user["n"])}</span>'
+                '<button type="submit" class="admin-lock-btn">Logout</button></form>'
+            ) + admin_header_btn
+        elif SUPABASE_ON and not s_user:
+            admin_header_btn = '<button onclick="openModal(\'userLoginModal\')" class="admin-lock-btn login-cta">Google/OTP</button>' + admin_header_btn
         admin_banner_html = ""
         fab_controls = ""
     content = HTML_TEMPLATE
@@ -2249,11 +3067,233 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     content = content.replace("{bg_layer}", bg_layer)
     content = content.replace("{bg_modal}", bg_modal)
     content = content.replace("{icon_size_modal}", icon_size_modal)
+    content = content.replace("{simple_user_modal}", profile_modal_html(s_user, up_course_opts) if s_user else simple_login_modal_html(up_course_opts))
+    content = content.replace("{admin_users_modal}", admin_users_modal)
     content = content.replace("{admin_header_btn}", admin_header_btn)
+    content = content.replace("{user_login_modal}", login_modal_html() if SUPABASE_ON and not user and not admin else "")
+    content = content.replace("{auth_js}", AUTH_JS if SUPABASE_ON and not user and not admin else "")
+    content = content.replace("{auth_css}", AUTH_CSS if SUPABASE_ON else "")
+    content = content.replace("{max_upload_files}", str(MAX_FILES_PER_UPLOAD))
     content = content.replace("{admin_banner_html}", admin_banner_html)
     content = content.replace("{fab_controls}", fab_controls)
     content = content.replace("{main_view_content}", main_view_content)
     return content
+
+
+@app.post("/user/login")
+def simple_user_login(
+    request: Request,
+    email: str = Form(...),
+    display_name: str = Form(...),
+    course: str = Form("B.Sc (Hons) Botany"),
+):
+    mail = (email or "").strip().lower()[:120]
+    disp = clean_text(display_name, 60)
+    if not mail or "@" not in mail or "." not in mail.split("@")[-1]:
+        return error_page(400, "Please enter a valid email ID.")
+    if not disp:
+        return error_page(400, "Please enter your name.")
+
+    c_val = course if course in course_names() else "B.Sc (Hons) Botany"
+    created = time.strftime("%Y-%m-%d", time.gmtime())
+
+    active_user = current_simple_user(request)
+    if active_user:
+        if active_user["email"].strip().lower() == mail:
+            return RedirectResponse(url=f"/?notice={urlq(f'Welcome back, {active_user[\"display_name\"]}!')}", status_code=303)
+        return RedirectResponse(
+            url=f"/?notice={urlq('!This browser already has an active account. Clear your session first before using a different email.')}",
+            status_code=303,
+        )
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM du_profiles WHERE LOWER(email) = ?", (mail,))
+    existing = cursor.fetchone()
+    if existing:
+        conn.close()
+        return RedirectResponse(
+            url=f"/?notice={urlq('!An account already exists with this email ID. Please use a different email.')}",
+            status_code=303,
+        )
+
+    cursor.execute(
+        "INSERT INTO du_profiles (email, display_name, course, created_at) VALUES (?, ?, ?, ?)",
+        (mail, disp, c_val, created),
+    )
+    conn.commit()
+    uid = cursor.lastrowid
+    conn.close()
+
+    resp = RedirectResponse(url=f"/?notice={urlq(f'Profile created for {disp}!')}", status_code=303)
+    resp.set_cookie(
+        key=SIMPLE_USER_COOKIE,
+        value=make_simple_user_token(int(uid)),
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+        max_age=SIMPLE_USER_TTL,
+    )
+    return resp
+
+
+@app.post("/user/profile")
+def simple_user_profile_update(
+    request: Request,
+    display_name: str = Form(...),
+    course: str = Form("B.Sc (Hons) Botany"),
+):
+    s_user = current_simple_user(request)
+    if not s_user:
+        return error_page(401, "Please enter your details first.")
+    disp = clean_text(display_name, 60) or s_user["display_name"]
+    c_val = course if course in course_names() else s_user["course"]
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE du_profiles SET display_name = ?, course = ? WHERE id = ?",
+        (disp, c_val, s_user["id"]),
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url=f"/?notice={urlq('Profile updated.')}", status_code=303)
+
+
+@app.post("/user/logout")
+def simple_user_logout():
+    resp = RedirectResponse(url="/?notice=Session+cleared.", status_code=303)
+    resp.delete_cookie(key=SIMPLE_USER_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+    return resp
+
+
+@app.get("/auth/google")
+def auth_google(request: Request):
+    if not SUPABASE_ON:
+        return error_page(404, "Sign-in is not set up yet.")
+    verifier = secrets.token_urlsafe(48)
+    challenge = _b64(hashlib.sha256(verifier.encode()).digest())
+    expires = int(time.time()) + 600
+    params = urllib.parse.urlencode({
+        "provider": "google",
+        "redirect_to": f"{site_origin(request)}/auth/callback",
+        "code_challenge": challenge,
+        "code_challenge_method": "s256",
+    })
+    response = RedirectResponse(url=f"{SUPABASE_URL}/auth/v1/authorize?{params}", status_code=303)
+    response.set_cookie(
+        key=PKCE_COOKIE, value=f"{verifier}.{expires}.{_user_sig(f'pkce|{verifier}|{expires}')}",
+        httponly=True, secure=COOKIE_SECURE, samesite="lax", path="/", max_age=600,
+    )
+    return response
+
+
+@app.get("/auth/callback")
+def auth_callback(request: Request, code: str = "", error: str = ""):
+    def fail(message: str):
+        response = RedirectResponse(url=f"/?notice={urlq('!' + message)}", status_code=303)
+        response.delete_cookie(key=PKCE_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+        return response
+
+    if not SUPABASE_ON:
+        return error_page(404, "Sign-in is not set up yet.")
+    if error or not code or len(code) > 300:
+        return fail("Google sign-in was cancelled or did not finish. Please try again.")
+    try:
+        verifier, expires, sig = request.cookies.get(PKCE_COOKIE, "").split(".")
+        valid = hmac.compare_digest(sig, _user_sig(f"pkce|{verifier}|{expires}")) and int(expires) > time.time()
+    except Exception:
+        valid = False
+    if not valid:
+        return fail("Your sign-in expired. Please try again.")
+    try:
+        data = supabase_call("/auth/v1/token?grant_type=pkce", {"auth_code": code, "code_verifier": verifier})
+        return complete_login(data, "google", RedirectResponse(url="/?fresh=1", status_code=303))
+    except AuthError as exc:
+        log.warning("google sign-in failed (%s)", exc.status)
+        return fail("Google sign-in failed. Please try again.")
+
+
+@app.post("/auth/phone/send")
+def auth_phone_send(request: Request, phone: str = Form(...)):
+    if not SUPABASE_ON:
+        return auth_json(False, "Sign-in is not set up yet.", 404)
+    number = normalize_phone(phone)
+    if not number:
+        return auth_json(False, "Please enter a valid mobile number (10 digits for India).", 400)
+    now, ip = time.time(), client_ip(request)
+    if len(_OTP_SENT) > 5000:
+        _OTP_SENT.clear()
+    if len(_OTP_IP) > 5000:
+        _OTP_IP.clear()
+    sent = _recent(_OTP_SENT.get(number, []), 600, now)
+    from_ip = _recent(_OTP_IP.get(ip, []), 3600, now)
+    _OTP_ALL[:] = _recent(_OTP_ALL, 3600, now)
+    if sent and now - sent[-1] < 60:
+        return auth_json(False, f"Please wait {int(60 - (now - sent[-1])) + 1} seconds before asking for another OTP.", 429)
+    if len(sent) >= 3 or len(from_ip) >= 8:
+        return auth_json(False, "Too many OTP requests. Please try again in a few minutes.", 429)
+    if len(_OTP_ALL) >= OTP_HOURLY_CAP:
+        log.error("OTP hourly cap reached (%s)", OTP_HOURLY_CAP)
+        return auth_json(False, "OTP sign-in is busy right now. Please try again later or continue with Google.", 503)
+    _OTP_SENT[number] = sent + [now]
+    _OTP_IP[ip] = from_ip + [now]
+    _OTP_ALL.append(now)
+    try:
+        supabase_call("/auth/v1/otp", {"phone": number})
+    except AuthError as exc:
+        log.warning("OTP send failed (%s) phone=%s", exc.status, mask_phone(number))
+        if exc.status == 429:
+            return auth_json(False, "Please wait a minute before asking for another OTP.", 429)
+        return auth_json(False, "We could not send the OTP right now. Please try again, or continue with Google.", 502)
+    return auth_json(True, "OTP sent.", phone=mask_phone(number))
+
+
+@app.post("/auth/phone/verify")
+def auth_phone_verify(request: Request, phone: str = Form(...), token: str = Form(...)):
+    if not SUPABASE_ON:
+        return auth_json(False, "Sign-in is not set up yet.", 404)
+    number = normalize_phone(phone)
+    token = token.strip()
+    if not number or not re.fullmatch(r"\d{6}", token):
+        return auth_json(False, "Please enter the 6-digit OTP.", 400)
+    now, ip = time.time(), client_ip(request)
+    if len(_OTP_BAD) > 5000:
+        _OTP_BAD.clear()
+    if len(_OTP_BAD_IP) > 5000:
+        _OTP_BAD_IP.clear()
+    bad = _recent(_OTP_BAD.get(number, []), 600, now)
+    bad_ip = _recent(_OTP_BAD_IP.get(ip, []), 600, now)
+    if len(bad) >= 6 or len(bad_ip) >= 20:
+        return auth_json(False, "Too many wrong attempts. Please wait a few minutes and request a new OTP.", 429)
+    try:
+        data = supabase_call("/auth/v1/verify", {"type": "sms", "phone": number.lstrip("+"), "token": token})
+    except AuthError as exc:
+        if exc.status in (400, 401, 403, 422):
+            _OTP_BAD[number] = bad + [now]
+            _OTP_BAD_IP[ip] = bad_ip + [now]
+            return auth_json(False, "That OTP is incorrect or has expired.", 400)
+        return auth_json(False, "We could not check the OTP right now. Please try again.", 502)
+    try:
+        response = complete_login(data, "phone", JSONResponse({"ok": True, "redirect": "/?fresh=1"}, headers={"Cache-Control": "no-store"}))
+    except AuthError:
+        return auth_json(False, "Sign-in failed. Please try again.", 502)
+    _OTP_BAD.pop(number, None)
+    return response
+
+
+@app.post("/logout-user")
+def logout_user(request: Request):
+    data = current_user(request)
+    now = time.time()
+    for key in [k for k, v in _USER_REVOKED.items() if v <= now]:
+        _USER_REVOKED.pop(key, None)
+    if data:
+        _USER_REVOKED[data["r"]] = data["e"]
+    response = RedirectResponse(url="/?fresh=1", status_code=303)
+    response.delete_cookie(key=USER_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+    return response
 
 
 _LOGIN_FAILS = {}
@@ -2307,15 +3347,21 @@ def logout(request: Request):
     return response
 
 
-def folder_redirect(course: str, subject: str = "", notice: str = "") -> RedirectResponse:
+def folder_url(course: str, subject: str = "", notice: str = "", sem: str = "") -> str:
     url = f"/?course={urlq(course)}"
     if subject:
         url += f"&subject={urlq(subject)}"
+    if sem and sem != "All Semesters":
+        url += f"&sem={urlq(sem)}"
     if notice:
         url += f"&notice={urlq(notice)}"
     else:
         url += "&fresh=1"
-    return RedirectResponse(url=url, status_code=303)
+    return url
+
+
+def folder_redirect(course: str, subject: str = "", notice: str = "", sem: str = "") -> RedirectResponse:
+    return RedirectResponse(url=folder_url(course, subject, notice, sem), status_code=303)
 
 
 @app.post("/upload")
@@ -2327,10 +3373,15 @@ async def upload_files(
     subject: str = Form(""),
     files: list[UploadFile] = File(...),
 ):
+    wants_json = "application/json" in request.headers.get("accept", "")
+
+    def fail(status: int, message: str):
+        return JSONResponse({"ok": False, "error": message}, status_code=status) if wants_json else error_page(status, message)
+
     if not is_admin(request):
-        return error_page(403, "Please log in as admin to do that.")
-    if len(files) > 60:
-        return error_page(400, "Please upload at most 60 files at a time.")
+        return fail(403, "Please log in as admin to do that.")
+    if len(files) > MAX_FILES_PER_UPLOAD:
+        return fail(400, f"Please upload at most {MAX_FILES_PER_UPLOAD} files at a time.")
     year = clean_year(year)
     if course != "auto" and course not in course_names():
         course = "auto"
@@ -2338,8 +3389,9 @@ async def upload_files(
         sem = "auto"
     conn = get_db()
     cursor = conn.cursor()
-    last_course, last_subject = None, ""
+    last_course, last_subject, last_sem = None, "", ""
     skipped = []
+    added = 0
     for file in files:
         if file.filename and file.filename.lower().endswith(".pdf"):
             data = await file.read()
@@ -2353,7 +3405,7 @@ async def upload_files(
             size_mb = f"{len(data) / (1024 * 1024):.2f} MB"
             clean_title, detected_course, detected_sem, detected_year = parse_filename(file.filename, course, sem, year)
             detected_subject = resolve_subject(detected_course, detected_sem, subject, file.filename)
-            last_course, last_subject = detected_course, detected_subject
+            last_course, last_subject, last_sem = detected_course, detected_subject, detected_sem
             ensure_subject(cursor, detected_course, detected_sem, detected_subject)
             cursor.execute(
                 """
@@ -2362,12 +3414,18 @@ async def upload_files(
                 """,
                 (clean_title, detected_course, detected_sem, detected_year, "pdf", stored_name, data, size_mb, detected_subject),
             )
+            added += 1
     conn.commit()
     conn.close()
+    if wants_json:
+        return JSONResponse({
+            "ok": True, "added": added, "skipped": skipped,
+            "redirect": folder_url(last_course, last_subject if subject.strip() else "", sem=(last_sem if subject.strip() else "")) if last_course else "/?fresh=1",
+        })
     skip_note = ("Skipped: " + ", ".join(skipped))[:180] if skipped else ""
     if not last_course:
         return RedirectResponse(url="/?" + (f"notice={urlq(skip_note)}" if skip_note else "fresh=1"), status_code=303)
-    return folder_redirect(last_course, last_subject if subject.strip() else "", notice=skip_note)
+    return folder_redirect(last_course, last_subject if subject.strip() else "", notice=skip_note, sem=(last_sem if subject.strip() else ""))
 
 
 @app.post("/edit-item")
@@ -2404,7 +3462,7 @@ def edit_item(
     ensure_subject(cursor, course, sem, final_subject)
     conn.commit()
     conn.close()
-    return folder_redirect(course, final_subject)
+    return folder_redirect(course, final_subject, sem=sem)
 
 
 @app.post("/add-link")
@@ -2439,17 +3497,20 @@ def add_link(
     ensure_subject(cursor, course, sem, final_subject)
     conn.commit()
     conn.close()
-    return folder_redirect(course, final_subject)
+    return folder_redirect(course, final_subject, sem=sem)
 
 
 def clean_subject_name(name: str) -> str:
     return " ".join(name.split())[:80]
 
 
-def subject_exists(course: str, name: str, ignore: str = "") -> bool:
-    for names in CURRICULUM.get(course, {}).values():
+def subject_exists(course: str, name: str, sem: str = "", ignore: str = "", ignore_sem: str = "") -> bool:
+    sems_to_check = CURRICULUM.get(course, {}).items() if not sem else [(sem, CURRICULUM.get(course, {}).get(sem, []))]
+    for sm, names in sems_to_check:
         for n in names:
-            if n.casefold() == name.casefold() and n.casefold() != ignore.casefold():
+            if n.casefold() == name.casefold():
+                if ignore and n.casefold() == ignore.casefold() and (not ignore_sem or sm == ignore_sem):
+                    continue
                 return True
     return False
 
@@ -2715,9 +3776,9 @@ def subject_add(
     conn = get_db()
     cursor = conn.cursor()
     reload_curriculum(cursor)
-    if subject_exists(course, name):
+    if subject_exists(course, name, sem=sem):
         conn.close()
-        return error_page(400, "A subject with this name already exists in this course.")
+        return error_page(400, "A subject with this name already exists in this semester.")
     cursor.execute(
         "INSERT INTO du_subjects (course, semester, name, icon, color) VALUES (?, ?, ?, ?, ?)",
         (course, sem, name, clean_icon(icon), clean_color(color)),
@@ -2728,8 +3789,8 @@ def subject_add(
     conn.commit()
     conn.close()
     notice = (
-        f"Added '{name}' and moved {moved} matching paper(s) into it."
-        if moved else f"Added '{name}'. No existing papers matched its name."
+        f"Added '{name}' ({sem}) and moved {moved} matching paper(s) into it."
+        if moved else f"Added '{name}' ({sem}). No existing papers matched its name."
     )
     return folder_redirect(course, notice=notice)
 
@@ -2739,6 +3800,7 @@ def subject_edit(
     request: Request,
     course: str = Form(...),
     old_name: str = Form(...),
+    old_sem: str = Form(""),
     new_name: str = Form(...),
     sem: str = Form(...),
     icon: str = Form(""),
@@ -2752,18 +3814,29 @@ def subject_edit(
     conn = get_db()
     cursor = conn.cursor()
     reload_curriculum(cursor)
-    if subject_exists(course, new_name, ignore=old_name):
+    if subject_exists(course, new_name, sem=sem, ignore=old_name, ignore_sem=old_sem):
         conn.close()
-        return error_page(400, "Another subject in this course already has that name.")
-    cursor.execute(
-        "UPDATE du_subjects SET name = ?, semester = ?, icon = ?, color = ? WHERE course = ? AND name = ?",
-        (new_name, sem, clean_icon(icon), clean_color(color), course, old_name),
-    )
-    if new_name != old_name:
+        return error_page(400, "Another subject in this semester already has that name.")
+    if old_sem:
         cursor.execute(
-            "UPDATE du_resources SET subject = ? WHERE course = ? AND subject = ?",
-            (new_name, course, old_name),
+            "UPDATE du_subjects SET name = ?, semester = ?, icon = ?, color = ? WHERE course = ? AND semester = ? AND name = ?",
+            (new_name, sem, clean_icon(icon), clean_color(color), course, old_sem, old_name),
         )
+        if new_name != old_name or sem != old_sem:
+            cursor.execute(
+                "UPDATE du_resources SET subject = ?, semester = ? WHERE course = ? AND semester = ? AND subject = ?",
+                (new_name, sem, course, old_sem, old_name),
+            )
+    else:
+        cursor.execute(
+            "UPDATE du_subjects SET name = ?, semester = ?, icon = ?, color = ? WHERE course = ? AND name = ?",
+            (new_name, sem, clean_icon(icon), clean_color(color), course, old_name),
+        )
+        if new_name != old_name:
+            cursor.execute(
+                "UPDATE du_resources SET subject = ? WHERE course = ? AND subject = ?",
+                (new_name, course, old_name),
+            )
     conn.commit()
     reload_curriculum(cursor)
     moved = sort_papers(cursor, course, only=new_name)
@@ -2786,13 +3859,23 @@ def subject_rescan(request: Request, course: str = Form(...)):
 
 
 @app.post("/subject/delete")
-def subject_delete(request: Request, course: str = Form(...), name: str = Form(...)):
+def subject_delete(request: Request, course: str = Form(...), name: str = Form(...), sem: str = Form("")):
     if not is_admin(request):
         return error_page(403, "Please log in as admin to do that.")
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("UPDATE du_resources SET subject = ? WHERE course = ? AND subject = ?", (UNSORTED, course, name))
-    cursor.execute("DELETE FROM du_subjects WHERE course = ? AND name = ?", (course, name))
+    if sem:
+        cursor.execute(
+            "UPDATE du_resources SET subject = ? WHERE course = ? AND semester = ? AND subject = ?",
+            (UNSORTED, course, sem, name),
+        )
+        cursor.execute(
+            "DELETE FROM du_subjects WHERE course = ? AND semester = ? AND name = ?",
+            (course, sem, name),
+        )
+    else:
+        cursor.execute("UPDATE du_resources SET subject = ? WHERE course = ? AND subject = ?", (UNSORTED, course, name))
+        cursor.execute("DELETE FROM du_subjects WHERE course = ? AND name = ?", (course, name))
     conn.commit()
     reload_curriculum(cursor)
     conn.close()
@@ -2822,6 +3905,11 @@ def diag(request: Request):
     n, total = cursor.fetchone()
     count_ms = (time.perf_counter() - t) * 1000
     try:
+        cursor.execute("SELECT COUNT(*), COALESCE(SUM(provider = 'google'), 0), COALESCE(SUM(provider = 'phone'), 0) FROM du_users")
+        user_total, user_google, user_phone = cursor.fetchone()
+    except Exception:
+        user_total = user_google = user_phone = 0
+    try:
         raw.close()
     except Exception:
         pass
@@ -2843,6 +3931,8 @@ def diag(request: Request):
         ("First question on a brand-new connection", f"{first_ms:.0f} ms"),
         ("Later questions on the same connection (4 tests)", f"{avg:.0f} ms on average (fastest {min(samples):.0f}, slowest {max(samples):.0f})"),
         ("Heavy query (count + total PDF size)", f"{count_ms:.0f} ms"),
+        ("Student sign-in", ("Required for everyone" if REQUIRE_LOGIN else "Optional") if SUPABASE_ON else "Not set up"),
+        ("Signed-in students (Google / phone)", f"{int(user_total)} ({int(user_google)} / {int(user_phone)})"),
         ("Papers stored / total PDF size", f"{n} / {int(total) / 1048576:.1f} MB"),
         ("Catalogue kept in memory", f"{len(SNAP['papers'])} papers, last refreshed {int(time.time() - SNAP['at'])} s ago"),
         ("Pages kept in memory", f"{len(_CACHE)} items"),
@@ -2898,7 +3988,7 @@ def view_pdf(item_id: int, request: Request):
     title, data = item
     size = len(data)
     etag = f'"pdf-{item_id}-{size}"'
-    cache_control = "public, max-age=604800, immutable"
+    cache_control = ("private" if REQUIRE_LOGIN else "public") + ", max-age=604800, immutable"
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag, "Cache-Control": cache_control})
     headers = {
@@ -2917,6 +4007,66 @@ def view_pdf(item_id: int, request: Request):
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         return Response(content=data[start:end + 1], status_code=206, media_type="application/pdf", headers=headers)
     return Response(content=data, media_type="application/pdf", headers=headers)
+
+
+MAX_BULK_DELETE = 500
+
+
+def redirect_with_notice(request: Request, message: str) -> RedirectResponse:
+    parts = urllib.parse.urlsplit(back_url(request))
+    pairs = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k not in ("notice", "fresh")]
+    pairs.append(("notice", message))
+    return RedirectResponse(url=parts.path + "?" + urllib.parse.urlencode(pairs), status_code=303)
+
+
+@app.post("/delete-bulk")
+def delete_bulk(request: Request, ids: list[int] = Form(...)):
+    if not is_admin(request):
+        return error_page(403, "Please log in as admin to do that.")
+    ids = list(dict.fromkeys(i for i in ids if i > 0))[:MAX_BULK_DELETE]
+    if not ids:
+        return error_page(400, "Select at least one paper first.")
+    present = {r[0] for r in SNAP["papers"]}
+    count = sum(1 for i in ids if i in present)
+    conn = get_db()
+    cursor = conn.cursor()
+    for start in range(0, len(ids), 100):
+        chunk = ids[start:start + 100]
+        cursor.execute("DELETE FROM du_resources WHERE id IN (" + ",".join("?" * len(chunk)) + ")", tuple(chunk))
+    conn.commit()
+    conn.close()
+    log.info("ADMIN bulk delete: %s papers", count)
+    return redirect_with_notice(request, f"Deleted {count} paper{'s' if count != 1 else ''}.")
+
+
+@app.post("/delete-all")
+def delete_all(request: Request, course: str = Form(...), subject: str = Form(""), sem: str = Form(""), confirm: str = Form("")):
+    if not is_admin(request):
+        return error_page(403, "Please log in as admin to do that.")
+    if confirm != "DELETE":
+        return error_page(400, "Deleting everything needs the word DELETE as confirmation.")
+    if course not in course_names():
+        return error_page(404, "Course not found.")
+    subject = subject.strip()
+    sem_filter = sem.strip() if sem and sem != "All Semesters" else ""
+    count = len([
+        r for r in SNAP["papers"]
+        if r[2] == course
+        and (not subject or (r[8] or UNSORTED) == subject)
+        and (not sem_filter or r[3] == sem_filter)
+    ])
+    conn = get_db()
+    cursor = conn.cursor()
+    if subject and sem_filter:
+        cursor.execute("DELETE FROM du_resources WHERE course = ? AND subject = ? AND semester = ?", (course, subject, sem_filter))
+    elif subject:
+        cursor.execute("DELETE FROM du_resources WHERE course = ? AND subject = ?", (course, subject))
+    else:
+        cursor.execute("DELETE FROM du_resources WHERE course = ?", (course,))
+    conn.commit()
+    conn.close()
+    log.info("ADMIN delete-all: %s papers in %s / %s / %s", count, course, subject or "(whole course)", sem_filter or "(all sems)")
+    return folder_redirect(course, notice=f"Deleted {count} paper{'s' if count != 1 else ''} from {subject or course}.")
 
 
 @app.post("/delete/{item_id}")
