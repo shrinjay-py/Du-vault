@@ -767,6 +767,10 @@ def simple_login_modal_html(course_options_html: str) -> str:
             </div>
             <button type="submit" class="btn-pill btn-caramel" style="margin-top: 8px; padding: 12px 0;">Enter Vault →</button>
         </form>
+        <div class="gate-admin-bar">
+            <span>Host or Admin?</span>
+            <button type="button" class="gate-admin-btn" onclick="openModal('loginModal')">Admin Login</button>
+        </div>
     </div>
 </div>
 """
@@ -2037,9 +2041,13 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 .modal { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(24,20,17,0.68); backdrop-filter: blur(5px); z-index: 200; align-items: center; justify-content: center; animation: fadeBackdrop 0.22s ease; }
 .modal.active { display: flex; }
 .modal.required-gate { z-index: 9500; background: rgba(20,16,13,0.78); backdrop-filter: blur(8px); }
+#loginModal { z-index: 9600; }
 .modal-content { background: var(--card-foam); width: 92%; max-width: 520px; border-radius: 22px; padding: 26px; max-height: 88vh; overflow-y: auto; border: 1px solid var(--border-latte); box-shadow: 0 22px 50px rgba(0,0,0,0.35); animation: popCard 0.28s cubic-bezier(0.22, 1, 0.36, 1); }
 .welcome-card { max-width: 410px; padding: 24px 22px; border-radius: 24px; background: linear-gradient(180deg, #FFFDFB 0%, #FBF6F0 100%); }
 .welcome-badge { display: inline-block; margin: 0 auto 8px; padding: 4px 12px; border-radius: 999px; background: rgba(167,122,83,0.14); color: var(--caramel); font-size: 0.68rem; font-weight: 700; letter-spacing: 1.2px; }
+.gate-admin-bar { margin-top: 16px; padding-top: 12px; border-top: 1px dashed var(--border-latte); display: flex; align-items: center; justify-content: space-between; font-size: 0.76rem; color: var(--text-muted); }
+.gate-admin-btn { background: transparent; border: 1px solid var(--border-latte); color: var(--text-dark); border-radius: 10px; padding: 5px 11px; font-size: 0.74rem; font-weight: 600; cursor: pointer; }
+.gate-admin-btn:hover { border-color: var(--caramel); color: var(--caramel); }
 @keyframes fadeBackdrop { from { opacity: 0; } to { opacity: 1; } }
 @keyframes popCard { from { opacity: 0; transform: translateY(14px) scale(0.97); } to { opacity: 1; transform: translateY(0) scale(1); } }
 .modal-title { font-family: 'Georgia', serif; font-size: 1.25rem; font-weight: bold; margin-bottom: 14px; }
