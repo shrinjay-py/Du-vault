@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import secrets
-import base64
 import difflib
 import unicodedata
 import threading
@@ -165,7 +164,12 @@ def send_otp_via_brevo(to_email: str, to_name: str, otp_code: str) -> tuple[bool
                 return True, ""
             return False, "Could not send OTP email."
     except urllib.error.HTTPError as exc:
-        log.warning("Brevo OTP error status=%s", exc.code)
+        err_detail = ""
+        try:
+            err_detail = exc.read().decode("utf-8", errors="ignore")[:200]
+        except Exception:
+            pass
+        log.warning("Brevo OTP error status=%s detail=%s", exc.code, err_detail)
         return False, "Could not send OTP email right now."
     except Exception as exc:
         log.warning("Brevo OTP request failed: %s", exc)
@@ -578,8 +582,8 @@ async def housekeeping(request: Request, call_next):
         headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if headers.get("content-type", "").startswith("text/html"):
         headers.setdefault("Content-Security-Policy", CSP + ("; upgrade-insecure-requests" if COOKIE_SECURE else ""))
-        if admin or path == "/diag" or request.cookies.get(SIMPLE_USER_COOKIE):
-            headers["Cache-Control"] = "private, no-store"
+        headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate"
+        headers["Vary"] = "Cookie"
     if ms > 1500:
         log.warning("SLOW %s %s %.0fms", request.method, path, ms)
     return response
@@ -1354,7 +1358,7 @@ PWA_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" 
   <text x="256" y="365" font-family="sans-serif" font-size="34" letter-spacing="4" font-weight="bold" fill="#1E1A17" text-anchor="middle">VAULT</text>
 </svg>"""
 
-SERVICE_WORKER_JS = """const CACHE_NAME = 'du-vault-cache-v24';
+SERVICE_WORKER_JS = """const CACHE_NAME = 'du-vault-cache-v25';
 const PRECACHE = [
   '/manifest.json',
   '/icon.svg',
@@ -1371,36 +1375,11 @@ self.addEventListener('activate', (e) => {
   );
   self.clients.claim();
 });
-function cacheable(res) {
-  return res && res.ok && !/no-store/i.test(res.headers.get('cache-control') || '');
-}
-async function handleNavigation(req, url) {
-  const cache = await caches.open(CACHE_NAME);
-  const network = fetch(req).then((res) => {
-    if (cacheable(res)) cache.put(req, res.clone());
-    return res;
-  });
-  if (url.searchParams.has('fresh') || url.searchParams.has('notice')) {
-    return network.catch(async () => (await caches.match(req)) || (await caches.match('/')) || Response.error());
-  }
-  const saved = await caches.match(req);
-  if (!saved) {
-    return network.catch(async () => (await caches.match('/')) || Response.error());
-  }
-  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 3000));
-  try {
-    return (await Promise.race([network, timeout])) || saved;
-  } catch (err) {
-    return saved;
-  }
-}
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (req.headers.has('range') || url.pathname.startsWith('/view/') || url.pathname.startsWith('/user/') || url.pathname.startsWith('/admin/') || url.pathname === '/diag') return;
-  if (req.mode === 'navigate') {
-    e.respondWith(handleNavigation(req, url));
+  if (req.mode === 'navigate' || req.headers.has('range') || url.pathname.startsWith('/view/') || url.pathname.startsWith('/user/') || url.pathname.startsWith('/admin/') || url.pathname === '/diag') {
     return;
   }
   e.respondWith(
@@ -1753,13 +1732,13 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
 .pdf-spinner { width: 44px; height: 44px; border: 3px solid rgba(167, 122, 83, 0.25); border-top: 3px solid var(--caramel); border-radius: 50%; animation: spinRing 0.9s linear infinite; margin-bottom: 14px; }
 @media (max-width: 480px) {
     header { padding: 9px 12px; gap: 6px; }
-    .brand-title { font-size: 0.94rem; }
-    .brand-right { gap: 6px; }
-    .founder-tag { font-size: 0.66rem; }
-    .founder-tag span.founder-name { font-size: 0.7rem; }
-    .college-subtag { font-size: 0.42rem; }
-    .admin-lock-btn { padding: 4px 7px; font-size: 0.66rem; border-radius: 9px; }
-    .user-chip { padding: 4px 8px; font-size: 0.68rem; max-width: 110px; }
+    .brand-title { font-size: 0.92rem; }
+    .brand-right { gap: 5px; }
+    .founder-tag { font-size: 0.62rem; }
+    .founder-tag span.founder-name { font-size: 0.66rem; }
+    .college-subtag { font-size: 0.4rem; }
+    .admin-lock-btn { padding: 4px 7px; font-size: 0.64rem; border-radius: 9px; }
+    .user-chip { padding: 4px 7px; font-size: 0.65rem; max-width: 96px; }
     .subject-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
     .subject-card { padding: 12px 8px 12px; border-radius: 20px; }
     .subject-icon { width: calc(var(--icon-box-size) * 0.85); height: calc(var(--icon-box-size) * 0.85); border-radius: calc(var(--icon-radius) * 0.88); margin-bottom: 8px; }
@@ -2019,7 +1998,7 @@ select { flex: 1; padding: 11px 14px; border-radius: 18px; border: 1px solid var
             document.getElementById('verifyEmail').value = data.email;
             document.getElementById('otpStep1Form').style.display = 'none';
             document.getElementById('otpStep2Form').style.display = 'block';
-            msg.textContent = 'OTP sent.';
+            msg.textContent = data.existing ? 'Account already exists — OTP sent to sign in.' : 'OTP sent.';
             document.getElementById('otpCodeInput').focus();
         } catch (err) {
             msg.textContent = 'Network error.';
@@ -2736,11 +2715,12 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
 
     up_course_opts = "".join(f'<option value="{esc(c)}">{esc(c)}</option>' for c in course_names())
     up_sem_opts = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in SEMESTERS[1:])
+    founder_credit = '<div class="founder-tag"><div>C/B- <span class="founder-name">Shrinjay Raj</span></div><span class="college-subtag">(Hansraj College)</span></div>'
     if admin:
         users_rows = all_simple_users()
         new_week = new_users_this_week_count()
         admin_users_modal = admin_users_modal_html(users_rows, new_week)
-        header_right_content = '<form action="/logout" method="POST" style="margin:0;"><button type="submit" class="admin-lock-btn">Logout</button></form>'
+        header_right_content = founder_credit + '<form action="/logout" method="POST" style="margin:0;"><button type="submit" class="admin-lock-btn">Logout</button></form>'
         admin_banner_html = (
             f'<div class="admin-banner">'
             f'<span>⚡ Admin • New This Week: <b>{new_week}</b> • Total Users: <b>{len(users_rows)}</b></span>'
@@ -2757,13 +2737,13 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
         </div>
         """
     elif s_user:
-        header_right_content = f'<button type="button" onclick="openModal(\'profileModal\')" class="user-chip">👤 {esc(s_user["display_name"])}</button>'
+        header_right_content = founder_credit + f'<button type="button" onclick="openModal(\'profileModal\')" class="user-chip">👤 {esc(s_user["display_name"])}</button>'
         admin_banner_html = ""
         fab_controls = ""
     else:
         header_right_content = (
-            '<div class="founder-tag"><div>C/B- <span class="founder-name">Shrinjay</span></div><span class="college-subtag">(Hansraj College)</span></div>'
-            '<button type="button" onclick="openModal(\'loginModal\')" class="admin-lock-btn">Admin</button>'
+            founder_credit
+            + '<button type="button" onclick="openModal(\'loginModal\')" class="admin-lock-btn">Admin</button>'
         )
         admin_banner_html = ""
         fab_controls = ""
@@ -2810,9 +2790,9 @@ def send_user_otp(
     if active_user and active_user["email"].strip().lower() != mail:
         return JSONResponse({"ok": False, "error": "This browser already has an active account."}, status_code=403)
 
-    existing = _q("SELECT id FROM du_profiles WHERE LOWER(email) = ?", (mail,))
-    if existing and not active_user:
-        return JSONResponse({"ok": False, "error": "Email already registered. Use a different email."}, status_code=409)
+    existing = _q("SELECT id, display_name FROM du_profiles WHERE LOWER(email) = ?", (mail,))
+    is_existing = bool(existing)
+    recipient_name = existing[0][1] if is_existing and existing[0][1] else disp
 
     now = time.time()
     with _OTP_LOCK:
@@ -2829,12 +2809,12 @@ def send_user_otp(
             "sent_at": now,
         }
 
-    ok, err = send_otp_via_brevo(mail, disp, otp_code)
+    ok, err = send_otp_via_brevo(mail, recipient_name, otp_code)
     if not ok:
         with _OTP_LOCK:
             _PENDING_OTPS.pop(mail, None)
         return JSONResponse({"ok": False, "error": err}, status_code=502)
-    return JSONResponse({"ok": True, "email": mail})
+    return JSONResponse({"ok": True, "email": mail, "existing": is_existing})
 
 
 @app.post("/user/otp/verify")
@@ -2866,10 +2846,7 @@ def verify_user_otp(
     if active_user and active_user["email"].strip().lower() != mail:
         return error_page(403, "This browser already has an active account.")
 
-    existing = _q("SELECT id FROM du_profiles WHERE LOWER(email) = ?", (mail,))
-    if existing and not active_user:
-        return error_page(409, "Email already registered. Use a different email.")
-
+    existing = _q("SELECT id, display_name, course FROM du_profiles WHERE LOWER(email) = ?", (mail,))
     created = time.strftime("%Y-%m-%d", time.gmtime(now))
     verified_at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now))
 
@@ -2877,18 +2854,24 @@ def verify_user_otp(
     cursor = conn.cursor()
     if existing:
         uid = int(existing[0][0])
-        cursor.execute("UPDATE du_profiles SET display_name = ?, course = ? WHERE id = ?", (disp, c_val, uid))
+        saved_name = existing[0][1] or disp
+        saved_course = existing[0][2] or c_val
+        notice_msg = f"Account already exists — welcome back, {saved_name}!"
     else:
         cursor.execute(
             "INSERT INTO du_profiles (email, display_name, course, created_at) VALUES (?, ?, ?, ?)",
             (mail, disp, c_val, created),
         )
         uid = int(cursor.lastrowid)
-    save_login_doc_record(cursor, uid, mail, disp, c_val, verified_at)
+        saved_name = disp
+        saved_course = c_val
+        notice_msg = f"Welcome, {saved_name}!"
+
+    save_login_doc_record(cursor, uid, mail, saved_name, saved_course, verified_at)
     conn.commit()
     conn.close()
 
-    resp = RedirectResponse(url=f"/?notice={urlq(f'Welcome, {disp}!')}", status_code=303)
+    resp = RedirectResponse(url=f"/?notice={urlq(notice_msg)}", status_code=303)
     resp.set_cookie(
         key=SIMPLE_USER_COOKIE,
         value=make_simple_user_token(uid),
