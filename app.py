@@ -1328,7 +1328,8 @@ def init_db():
 #   OPENROUTER_MODELS   - comma-separated model ids, tried in this order (defaults below)
 #   CHATBOT_ENABLED     - set to 0 to switch the chatbot off without touching code
 #   CHAT_DAILY_CAP      - max OpenRouter requests per UTC day (free accounts get 50; default 45)
-#   CHAT_LIMIT_ANON / CHAT_LIMIT_STUDENT / CHAT_LIMIT_ADMIN - fresh questions per person per day
+#   CHAT_LIMIT_STUDENT / CHAT_LIMIT_ADMIN - fresh questions per signed-in person per day
+#   (the chatbot is only shown to, and only answers, signed-in students and the admin)
 def _env_int(name: str, default: int) -> int:
     try:
         return int((os.getenv(name) or "").strip() or default)
@@ -1339,7 +1340,6 @@ def _env_int(name: str, default: int) -> int:
 OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
 CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "1") == "1"
 CHAT_DAILY_CAP = _env_int("CHAT_DAILY_CAP", 45)
-CHAT_LIMIT_ANON = _env_int("CHAT_LIMIT_ANON", 8)
 CHAT_LIMIT_STUDENT = _env_int("CHAT_LIMIT_STUDENT", 20)
 CHAT_LIMIT_ADMIN = _env_int("CHAT_LIMIT_ADMIN", 60)
 CHAT_PER_MINUTE_CAP = 18  # OpenRouter allows 20 requests/minute on free models
@@ -1453,12 +1453,13 @@ def _chat_hash(question: str, subject: str, mode: str, choice: str) -> str:
 
 
 def _chat_identity(request: Request):
+    """Signed-in people only. Returns (key, daily limit) or None for visitors who are not signed in."""
     if is_admin(request):
         return "admin", CHAT_LIMIT_ADMIN
     su = current_simple_user(request)
     if su:
         return f"u{su['id']}", CHAT_LIMIT_STUDENT
-    return f"ip:{client_ip(request)}", CHAT_LIMIT_ANON
+    return None
 
 
 def _chat_too_fast(key: str) -> bool:
@@ -1631,6 +1632,8 @@ def _chat_cache_put(qhash, subject, mode, question, answer, model_id, model_labe
 
 
 def _chat_handle(request: Request, data: dict):
+    if _chat_identity(request) is None:
+        return {"ok": False, "error": "Please sign in to use the study assistant."}, 401
     question = clean_text(str(data.get("question") or ""), CHAT_MAX_QUESTION)
     if len(question) < 3:
         return {"ok": False, "error": "Please type a longer question."}, 400
@@ -1643,7 +1646,10 @@ def _chat_handle(request: Request, data: dict):
     course = clean_text(str(data.get("course") or ""), 80)
     subject = clean_text(str(data.get("subject") or ""), 80)
 
-    key, limit = _chat_identity(request)
+    who = _chat_identity(request)
+    if who is None:
+        return {"ok": False, "error": "Please sign in to use the study assistant."}, 401
+    key, limit = who
     if _chat_too_fast(key):
         return {"ok": False, "error": "You are sending questions too fast. Please wait a couple of seconds."}, 429
 
@@ -1739,116 +1745,215 @@ async def api_chat(request: Request):
     return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
 
 
-def chat_widget_html(admin: bool) -> str:
+def chat_widget_html(admin: bool, s_user=None) -> str:
+    """The chat bar is only added to the page for the signed-in admin or a signed-in student."""
     if not (CHATBOT_ENABLED and OPENROUTER_API_KEY):
         return ""
+    if not admin and not s_user:
+        return ""
+    if admin:
+        who = {"name": "Admin", "uid": "admin"}
+    else:
+        first = (clean_text(str(s_user.get("display_name") or ""), 40).split(" ") or [""])[0][:24]
+        who = {"name": first or "there", "uid": str(s_user.get("id"))}
+    user_json = json.dumps(who).replace("<", "\\u003c")
     models_json = json.dumps(CHAT_MODELS).replace("<", "\\u003c")
     modes_json = json.dumps([{"id": k, "label": v[0]} for k, v in CHAT_MODES.items()])
     return (
         CHAT_WIDGET_HTML.replace("__CHAT_MODELS_JSON__", models_json)
         .replace("__CHAT_MODES_JSON__", modes_json)
-        .replace("__CHAT_BOTTOM__", "84px" if admin else "22px")
+        .replace("__CHAT_USER_JSON__", user_json)
+        .replace("__CHAT_BOTTOM__", "84px" if admin else "14px")
+        .replace("__CHAT_PAD__", "170px" if admin else "96px")
     )
 
 
-CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant (floating chat) -->
+CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant: bottom ask-bar + conversation sheet with menu drawer + first-time guide -->
 <div id="dvcRoot" style="--dvc-bottom:__CHAT_BOTTOM__">
 <style>
+body { padding-bottom: __CHAT_PAD__ !important; }
+body:has(.modal.active) #dvcRoot, body:has(#pdfViewerModal.active) #dvcRoot { display: none !important; }
 #dvcRoot, #dvcRoot * { box-sizing: border-box; }
-#dvcRoot .dvc-launcher { display: none; position: fixed; right: 16px; bottom: var(--dvc-bottom, 22px); z-index: 100001; width: 54px; height: 54px; border-radius: 50%; border: none; background: var(--caramel, #A77A53); color: #FAF6F2; box-shadow: 0 6px 20px rgba(30,26,23,0.38); cursor: pointer; align-items: center; justify-content: center; padding: 0; transition: transform 0.15s ease; }
-#dvcRoot .dvc-launcher.dvc-ready { display: flex; }
-#dvcRoot .dvc-launcher:hover { transform: scale(1.06); }
-#dvcRoot .dvc-panel { display: none; position: fixed; right: 16px; bottom: calc(var(--dvc-bottom, 22px) + 66px); width: min(390px, calc(100vw - 24px)); height: min(580px, calc(100vh - 150px)); z-index: 100002; flex-direction: column; background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 18px; box-shadow: 0 18px 48px rgba(20,16,13,0.35); overflow: hidden; font-family: 'Inter', sans-serif; }
-#dvcRoot .dvc-panel.dvc-open { display: flex; }
-#dvcRoot .dvc-head { background: var(--espresso, #1E1A17); color: #FAF6F2; padding: 10px 12px 10px 16px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#dvcRoot .dvc-title { display: flex; flex-direction: column; min-width: 0; }
-#dvcRoot .dvc-title strong { font-family: 'Georgia', serif; font-size: 0.98rem; letter-spacing: 0.3px; }
-#dvcRoot .dvc-title small { font-size: 0.64rem; color: #D8C7B6; }
-#dvcRoot .dvc-head-btns { display: flex; gap: 4px; }
-#dvcRoot .dvc-icon-btn { background: rgba(255,255,255,0.10); color: #FAF6F2; border: none; border-radius: 10px; min-width: 32px; height: 32px; padding: 0 8px; font-size: 0.8rem; font-weight: 700; cursor: pointer; }
-#dvcRoot .dvc-icon-btn:hover { background: rgba(255,255,255,0.22); }
-#dvcRoot .dvc-opts { display: flex; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border-latte, #D8C7B6); background: var(--bg-latte, #E8DDD1); }
-#dvcRoot .dvc-opts select { flex: 1; min-width: 0; padding: 7px 8px; border-radius: 10px; border: 1px solid var(--border-latte, #D8C7B6); background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); font-size: 0.78rem; font-family: inherit; }
-#dvcRoot .dvc-log { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; -webkit-overflow-scrolling: touch; }
-#dvcRoot .dvc-msg { max-width: 92%; padding: 9px 12px; border-radius: 14px; font-size: 0.86rem; line-height: 1.5; word-wrap: break-word; overflow-wrap: anywhere; }
-#dvcRoot .dvc-user { align-self: flex-end; background: var(--espresso, #1E1A17); color: #FAF6F2; border-bottom-right-radius: 4px; white-space: pre-wrap; }
-#dvcRoot .dvc-bot { align-self: flex-start; background: #fff; border: 1px solid var(--border-latte, #D8C7B6); border-bottom-left-radius: 4px; }
-#dvcRoot .dvc-bot p { margin: 0 0 6px; }
+#dvcRoot button, #dvcRoot select, #dvcRoot textarea { font-family: 'Inter', sans-serif; }
+
+/* ---- bottom ask bar ---- */
+#dvcRoot .dvc-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px)); width: min(720px, calc(100vw - 20px)); z-index: 100001; display: flex; align-items: flex-end; gap: 8px; background: var(--espresso, #1E1A17); border: 1px solid rgba(255,255,255,0.12); border-radius: 28px; padding: 7px 7px 7px 14px; box-shadow: 0 10px 30px rgba(20,16,13,0.40); transition: box-shadow 0.2s ease, border-color 0.2s ease; }
+#dvcRoot .dvc-bar:focus-within { border-color: rgba(201,152,95,0.9); box-shadow: 0 10px 30px rgba(20,16,13,0.40), 0 0 0 3px rgba(167,122,83,0.28); }
+#dvcRoot .dvc-bar-mark { flex: 0 0 auto; align-self: center; width: 30px; height: 30px; border-radius: 10px; background: var(--caramel, #A77A53); color: #FAF6F2; display: flex; align-items: center; justify-content: center; }
+#dvcRoot .dvc-bar textarea { flex: 1; min-width: 0; resize: none; max-height: 110px; border: none; outline: none; background: transparent; color: #FAF6F2; font-size: 16px; line-height: 1.4; padding: 10px 0; }
+#dvcRoot .dvc-bar textarea::placeholder { color: #BFA898; opacity: 1; }
+#dvcRoot .dvc-send { flex: 0 0 auto; width: 42px; height: 42px; border-radius: 50%; border: none; background: var(--caramel, #A77A53); color: #FAF6F2; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+#dvcRoot .dvc-send:disabled { opacity: 0.5; cursor: default; }
+#dvcRoot .dvc-send.dvc-pulse { animation: dvcPulse 1.4s ease-out infinite; }
+@keyframes dvcPulse { 0% { box-shadow: 0 0 0 0 rgba(167,122,83,0.75); } 100% { box-shadow: 0 0 0 14px rgba(167,122,83,0); } }
+
+/* ---- conversation sheet ---- */
+#dvcRoot .dvc-sheet { display: none; position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px) + var(--dvc-bar-h, 56px) + 10px); width: min(720px, calc(100vw - 20px)); height: min(600px, calc(var(--dvc-vh, 100vh) - var(--dvc-bottom, 14px) - var(--dvc-bar-h, 56px) - 80px)); z-index: 100002; flex-direction: column; background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 24px; box-shadow: 0 20px 56px rgba(20,16,13,0.38); overflow: hidden; font-family: 'Inter', sans-serif; }
+#dvcRoot .dvc-sheet.dvc-open { display: flex; animation: dvcUp 0.22s ease-out; }
+@keyframes dvcUp { from { opacity: 0; transform: translate(-50%, 14px); } to { opacity: 1; transform: translate(-50%, 0); } }
+#dvcRoot .dvc-head { background: linear-gradient(135deg, #1E1A17, #2F251D); padding: 10px 12px; display: flex; align-items: center; gap: 8px; }
+#dvcRoot .dvc-grow { flex: 1; }
+#dvcRoot .dvc-icon-btn { flex: 0 0 auto; width: 36px; height: 36px; border-radius: 12px; border: none; background: rgba(255,255,255,0.10); color: #FAF6F2; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+#dvcRoot .dvc-icon-btn:hover { background: rgba(255,255,255,0.20); }
+#dvcRoot .dvc-sel { appearance: none; -webkit-appearance: none; min-width: 0; max-width: 38%; height: 32px; padding: 0 26px 0 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.16); background-color: rgba(255,255,255,0.08); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23FAF6F2' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 10px center; color: #FAF6F2; font-size: 12px; font-weight: 600; cursor: pointer; text-overflow: ellipsis; }
+#dvcRoot .dvc-sel option { color: #261E19; background: #fff; }
+#dvcRoot .dvc-log { flex: 1; overflow-y: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 16px; -webkit-overflow-scrolling: touch; }
+
+/* greeting / empty state */
+#dvcRoot .dvc-welcome { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
+#dvcRoot .dvc-hello { font-family: Georgia, serif; font-size: 1.75rem; line-height: 1.2; font-weight: 700; background: linear-gradient(90deg, #8A5A2B, #C9985F); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; overflow-wrap: anywhere; }
+#dvcRoot .dvc-sub { font-size: 0.95rem; color: var(--text-muted, #7E6A5B); margin-bottom: 14px; }
+#dvcRoot .dvc-sugg { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; background: #fff; border: 1px solid var(--border-latte, #D8C7B6); border-radius: 16px; padding: 12px 14px; margin-bottom: 8px; font-size: 0.86rem; line-height: 1.35; cursor: pointer; color: var(--text-dark, #261E19); transition: border-color 0.15s ease, background 0.15s ease; }
+#dvcRoot .dvc-sugg:hover { border-color: var(--caramel, #A77A53); background: #FFFDFB; }
+#dvcRoot .dvc-sugg svg { flex: 0 0 auto; color: var(--caramel, #A77A53); }
+
+/* messages */
+#dvcRoot .dvc-msg { font-size: 0.9rem; line-height: 1.55; word-wrap: break-word; overflow-wrap: anywhere; }
+#dvcRoot .dvc-user { align-self: flex-end; max-width: 86%; background: var(--bg-latte, #E8DDD1); padding: 9px 14px; border-radius: 18px 18px 4px 18px; white-space: pre-wrap; }
+#dvcRoot .dvc-row { display: flex; gap: 10px; align-items: flex-start; }
+#dvcRoot .dvc-mark { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 9px; background: var(--caramel, #A77A53); color: #FAF6F2; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
+#dvcRoot .dvc-mark.dvc-working { animation: dvcBreathe 1.3s ease-in-out infinite; }
+@keyframes dvcBreathe { 0%, 100% { transform: scale(0.92); opacity: 0.75; } 50% { transform: scale(1.06); opacity: 1; } }
+#dvcRoot .dvc-bot { flex: 1; min-width: 0; font-size: 0.9rem; line-height: 1.6; animation: dvcFade 0.35s ease-out; }
+@keyframes dvcFade { from { opacity: 0; } to { opacity: 1; } }
+#dvcRoot .dvc-bot p { margin: 0 0 7px; }
 #dvcRoot .dvc-bot p:last-child { margin-bottom: 0; }
-#dvcRoot .dvc-bot .dvc-h { font-weight: 700; color: var(--caramel, #A77A53); margin-top: 4px; }
-#dvcRoot .dvc-bot ul { margin: 2px 0 6px 18px; padding: 0; }
-#dvcRoot .dvc-bot li { margin-bottom: 3px; }
-#dvcRoot .dvc-note { align-self: center; text-align: center; font-size: 0.74rem; color: var(--text-muted, #7E6A5B); padding: 2px 8px; }
-#dvcRoot .dvc-err { align-self: flex-start; background: #FBEAE7; color: #7A271A; border: 1px solid #F0C4BC; border-bottom-left-radius: 4px; }
-#dvcRoot .dvc-meta { font-size: 0.68rem; color: var(--text-muted, #7E6A5B); margin-top: 7px; }
-#dvcRoot .dvc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
-#dvcRoot .dvc-pill { background: var(--bg-latte, #E8DDD1); color: var(--text-dark, #261E19); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 999px; padding: 4px 10px; font-size: 0.72rem; font-weight: 600; cursor: pointer; font-family: inherit; }
-#dvcRoot .dvc-pill:hover { background: var(--border-latte, #D8C7B6); }
-#dvcRoot .dvc-dots span { display: inline-block; width: 6px; height: 6px; margin-right: 3px; border-radius: 50%; background: var(--caramel, #A77A53); animation: dvcBlink 1.2s infinite ease-in-out; }
-#dvcRoot .dvc-dots span:nth-child(2) { animation-delay: 0.2s; }
-#dvcRoot .dvc-dots span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes dvcBlink { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
-#dvcRoot .dvc-compose { display: flex; gap: 8px; align-items: flex-end; padding: 10px 12px; border-top: 1px solid var(--border-latte, #D8C7B6); background: var(--card-foam, #FBF8F5); }
-#dvcRoot .dvc-compose textarea { flex: 1; resize: none; max-height: 100px; padding: 9px 11px; border-radius: 12px; border: 1px solid var(--border-latte, #D8C7B6); background: var(--bg-latte, #E8DDD1); color: var(--text-dark, #261E19); font-size: 16px; font-family: inherit; line-height: 1.35; outline: none; }
-#dvcRoot .dvc-send { background: var(--caramel, #A77A53); color: #FAF6F2; border: none; border-radius: 12px; padding: 10px 16px; font-size: 0.85rem; font-weight: 700; cursor: pointer; font-family: inherit; }
-#dvcRoot .dvc-send:disabled { opacity: 0.55; cursor: default; }
-#dvcRoot .dvc-hist { display: none; position: absolute; left: 0; right: 0; top: 54px; bottom: 0; background: var(--card-foam, #FBF8F5); z-index: 3; flex-direction: column; }
-#dvcRoot .dvc-hist.dvc-open { display: flex; }
-#dvcRoot .dvc-hist-bar { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; font-weight: 700; font-size: 0.85rem; border-bottom: 1px solid var(--border-latte, #D8C7B6); }
-#dvcRoot .dvc-hist-list { flex: 1; overflow-y: auto; padding: 8px 12px; }
-#dvcRoot .dvc-hist-item { display: block; width: 100%; text-align: left; background: #fff; border: 1px solid var(--border-latte, #D8C7B6); border-radius: 12px; padding: 9px 11px; margin-bottom: 8px; cursor: pointer; font-family: inherit; color: var(--text-dark, #261E19); }
-#dvcRoot .dvc-hist-item b { display: block; font-size: 0.82rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#dvcRoot .dvc-hist-item span { font-size: 0.68rem; color: var(--text-muted, #7E6A5B); }
-@media (max-width: 640px) {
-  #dvcRoot .dvc-panel { left: 8px; right: 8px; width: auto; bottom: calc(8px + env(safe-area-inset-bottom, 0px)); height: min(80vh, 640px); }
+#dvcRoot .dvc-bot .dvc-h { font-family: Georgia, serif; font-size: 1.02rem; font-weight: 700; color: #7A4F26; margin-top: 4px; }
+#dvcRoot .dvc-bot ul { margin: 2px 0 8px 18px; padding: 0; }
+#dvcRoot .dvc-bot li { margin-bottom: 4px; }
+#dvcRoot .dvc-think { color: var(--text-muted, #7E6A5B); font-size: 0.86rem; padding-top: 4px; }
+#dvcRoot .dvc-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.72rem; color: var(--text-muted, #7E6A5B); margin-top: 8px; }
+#dvcRoot .dvc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+#dvcRoot .dvc-pill { background: transparent; color: var(--text-dark, #261E19); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 999px; padding: 5px 12px; font-size: 0.76rem; font-weight: 600; cursor: pointer; }
+#dvcRoot .dvc-pill:hover { background: var(--bg-latte, #E8DDD1); }
+#dvcRoot .dvc-note { align-self: center; text-align: center; font-size: 0.78rem; color: var(--text-muted, #7E6A5B); padding: 2px 8px; }
+#dvcRoot .dvc-err { align-self: stretch; background: #FBEAE7; color: #7A271A; border: 1px solid #F0C4BC; border-radius: 14px; padding: 10px 13px; }
+
+/* menu drawer (three-line button) */
+#dvcRoot .dvc-scrim { display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(20,16,13,0.45); z-index: 4; }
+#dvcRoot .dvc-scrim.dvc-open { display: block; }
+#dvcRoot .dvc-drawer { position: absolute; top: 0; bottom: 0; left: 0; width: min(310px, 84%); z-index: 5; background: var(--card-foam, #FBF8F5); border-right: 1px solid var(--border-latte, #D8C7B6); transform: translateX(-102%); transition: transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1); display: flex; flex-direction: column; padding: 16px 14px 12px; box-shadow: 8px 0 28px rgba(20,16,13,0.18); }
+#dvcRoot .dvc-drawer.dvc-open { transform: translateX(0); }
+#dvcRoot .dvc-dr-top { display: flex; gap: 11px; align-items: flex-start; padding-bottom: 14px; border-bottom: 1px solid var(--border-latte, #D8C7B6); margin-bottom: 12px; }
+#dvcRoot .dvc-dr-top .dvc-mark { width: 36px; height: 36px; border-radius: 12px; margin-top: 0; }
+#dvcRoot .dvc-dr-title { font-family: Georgia, serif; font-weight: 700; font-size: 1.05rem; }
+#dvcRoot .dvc-dr-note { font-size: 0.76rem; line-height: 1.45; color: var(--text-muted, #7E6A5B); margin-top: 3px; }
+#dvcRoot .dvc-newchat { display: flex; align-items: center; gap: 8px; width: 100%; background: var(--espresso, #1E1A17); color: #FAF6F2; border: none; border-radius: 14px; padding: 11px 14px; font-size: 0.86rem; font-weight: 600; cursor: pointer; margin-bottom: 14px; }
+#dvcRoot .dvc-dr-label { font-size: 0.8rem; font-weight: 600; color: var(--text-muted, #7E6A5B); margin: 0 2px 8px; }
+#dvcRoot .dvc-hist-list { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
+#dvcRoot .dvc-hist-item { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 12px; padding: 9px 10px; cursor: pointer; color: var(--text-dark, #261E19); }
+#dvcRoot .dvc-hist-item:hover { background: var(--bg-latte, #E8DDD1); }
+#dvcRoot .dvc-hist-item b { display: block; font-size: 0.84rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dvcRoot .dvc-hist-item span { font-size: 0.7rem; color: var(--text-muted, #7E6A5B); }
+#dvcRoot .dvc-clear { background: transparent; border: none; color: var(--text-muted, #7E6A5B); font-size: 0.78rem; font-weight: 600; text-align: left; padding: 8px 2px 2px; cursor: pointer; text-decoration: underline; }
+
+/* ---- first-time guide ---- */
+#dvcRoot .dvc-tour { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 100000; }
+#dvcRoot .dvc-tour[hidden] { display: none; }
+#dvcRoot .dvc-tour-catch { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
+#dvcRoot .dvc-tour-spot { position: absolute; border-radius: 34px; box-shadow: 0 0 0 100vmax rgba(20,16,13,0.68); pointer-events: none; }
+#dvcRoot .dvc-tour-spot::after { content: ""; position: absolute; top: -4px; left: -4px; right: -4px; bottom: -4px; border-radius: 38px; border: 2px solid var(--caramel, #A77A53); animation: dvcRing 1.6s ease-out infinite; }
+@keyframes dvcRing { 0% { opacity: 0.95; transform: scale(1); } 100% { opacity: 0; transform: scale(1.05); } }
+#dvcRoot .dvc-tour-card { position: absolute; left: 50%; transform: translateX(-50%); width: min(350px, calc(100vw - 24px)); background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); border-radius: 20px; padding: 18px 18px 16px; box-shadow: 0 18px 48px rgba(0,0,0,0.5); font-family: 'Inter', sans-serif; }
+#dvcRoot .dvc-tour-card::after { content: ""; position: absolute; left: 50%; bottom: -9px; width: 18px; height: 18px; background: var(--card-foam, #FBF8F5); transform: translateX(-50%) rotate(45deg); border-radius: 3px; }
+#dvcRoot .dvc-tour-badge { display: inline-block; background: var(--caramel, #A77A53); color: #FAF6F2; font-size: 0.72rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; margin-bottom: 9px; }
+#dvcRoot .dvc-tour-card h3 { font-family: Georgia, serif; font-size: 1.12rem; margin: 0 0 6px; }
+#dvcRoot .dvc-tour-card p { font-size: 0.85rem; line-height: 1.5; color: var(--text-muted, #7E6A5B); margin: 0 0 12px; }
+#dvcRoot .dvc-tour-try { display: block; width: 100%; text-align: left; background: #fff; border: 1px dashed var(--caramel, #A77A53); border-radius: 12px; padding: 10px 12px; font-size: 0.84rem; font-weight: 600; color: var(--text-dark, #261E19); cursor: pointer; margin-bottom: 12px; }
+#dvcRoot .dvc-tour-row { display: flex; gap: 8px; }
+#dvcRoot .dvc-tour-go { flex: 1; background: var(--caramel, #A77A53); color: #FAF6F2; border: none; border-radius: 12px; padding: 11px; font-size: 0.86rem; font-weight: 700; cursor: pointer; }
+#dvcRoot .dvc-tour-skip { background: transparent; color: var(--text-muted, #7E6A5B); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 12px; padding: 11px 14px; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
+@media (prefers-reduced-motion: reduce) {
+  #dvcRoot * { animation: none !important; transition: none !important; }
 }
 </style>
 
-<button type="button" id="dvcLauncher" class="dvc-launcher" aria-label="Open study assistant" aria-expanded="false">
-  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></svg>
-</button>
-
-<section id="dvcPanel" class="dvc-panel" role="dialog" aria-label="DU Vault study assistant">
+<section id="dvcPanel" class="dvc-sheet" role="dialog" aria-label="DU Vault study assistant">
   <div class="dvc-head">
-    <div class="dvc-title"><strong>Study Assistant</strong><small>AI can make mistakes. Verify with your textbook.</small></div>
-    <div class="dvc-head-btns">
-      <button type="button" id="dvcHistBtn" class="dvc-icon-btn" title="Past questions">History</button>
-      <button type="button" id="dvcClose" class="dvc-icon-btn" title="Close" aria-label="Close">&#10005;</button>
-    </div>
-  </div>
-  <div class="dvc-opts">
-    <select id="dvcModel" aria-label="AI model"></select>
-    <select id="dvcMode" aria-label="Answer type"></select>
+    <button type="button" id="dvcMenuBtn" class="dvc-icon-btn" aria-label="Open menu" aria-expanded="false">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <select id="dvcModel" class="dvc-sel" aria-label="AI model"></select>
+    <select id="dvcMode" class="dvc-sel" aria-label="Answer type"></select>
+    <span class="dvc-grow"></span>
+    <button type="button" id="dvcClose" class="dvc-icon-btn" aria-label="Close chat">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
   </div>
   <div id="dvcLog" class="dvc-log" aria-live="polite"></div>
-  <div id="dvcHist" class="dvc-hist">
-    <div class="dvc-hist-bar"><span>Your past questions</span><span><button type="button" id="dvcHistClear" class="dvc-pill">Clear all</button> <button type="button" id="dvcHistBack" class="dvc-pill">Back</button></span></div>
+  <div id="dvcScrim" class="dvc-scrim"></div>
+  <aside id="dvcDrawer" class="dvc-drawer" aria-label="Chat menu">
+    <div class="dvc-dr-top">
+      <span class="dvc-mark" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9L19 15z"/></svg></span>
+      <div><div class="dvc-dr-title">Study Assistant</div><div class="dvc-dr-note">AI can make mistakes. Verify with your textbook.</div></div>
+    </div>
+    <button type="button" id="dvcNew" class="dvc-newchat">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
+    </button>
+    <div class="dvc-dr-label">History</div>
     <div id="dvcHistList" class="dvc-hist-list"></div>
-  </div>
-  <div class="dvc-compose">
-    <textarea id="dvcInput" rows="1" maxlength="600" placeholder="Ask a question from your syllabus..." aria-label="Your question"></textarea>
-    <button type="button" id="dvcSend" class="dvc-send">Send</button>
-  </div>
+    <button type="button" id="dvcHistClear" class="dvc-clear">Clear history</button>
+  </aside>
 </section>
+
+<div id="dvcBar" class="dvc-bar">
+  <span class="dvc-bar-mark" aria-hidden="true">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9L19 15z"/></svg>
+  </span>
+  <textarea id="dvcInput" rows="1" maxlength="600" placeholder="Ask a study question..." aria-label="Ask a study question"></textarea>
+  <button type="button" id="dvcSend" class="dvc-send" aria-label="Send question">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+  </button>
+</div>
+
+<div id="dvcTour" class="dvc-tour" hidden>
+  <div id="dvcTourCatch" class="dvc-tour-catch"></div>
+  <div id="dvcTourSpot" class="dvc-tour-spot"></div>
+  <div id="dvcTourCard" class="dvc-tour-card" role="dialog" aria-label="How to use the study assistant">
+    <span class="dvc-tour-badge">New</span>
+    <h3>Ask your doubts right here</h3>
+    <p>Type any question from your syllabus in this box and get an exam-ready answer in seconds. Tap the menu inside the chat to find your past questions.</p>
+    <button type="button" id="dvcTourTry" class="dvc-tour-try"></button>
+    <div class="dvc-tour-row">
+      <button type="button" id="dvcTourGo" class="dvc-tour-go">Try this question</button>
+      <button type="button" id="dvcTourSkip" class="dvc-tour-skip">Maybe later</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (function () {
   var MODELS = __CHAT_MODELS_JSON__;
   var MODES = __CHAT_MODES_JSON__;
-  var HIST_KEY = 'duv_chat_hist_v1';
+  var USER = __CHAT_USER_JSON__;
+  var HIST_KEY = 'duv_chat_hist_v1_' + USER.uid;
+  var TOUR_KEY = 'duv_chat_tour_v1_' + USER.uid;
+  var SPARK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9L19 15z"/></svg>';
+  var ARROW = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M8 7h9v9"/></svg>';
   var $ = function (id) { return document.getElementById(id); };
-  var launcher = $('dvcLauncher'), panel = $('dvcPanel'), logEl = $('dvcLog'), input = $('dvcInput');
+  var root = $('dvcRoot'), bar = $('dvcBar'), panel = $('dvcPanel'), logEl = $('dvcLog'), input = $('dvcInput');
   var sendBtn = $('dvcSend'), modelSel = $('dvcModel'), modeSel = $('dvcMode');
-  var histBox = $('dvcHist'), histList = $('dvcHistList');
-  if (!launcher || !panel) { return; }
-  var busy = false, welcomed = false;
+  var drawer = $('dvcDrawer'), scrim = $('dvcScrim'), menuBtn = $('dvcMenuBtn'), histList = $('dvcHistList');
+  var tour = $('dvcTour'), tourSpot = $('dvcTourSpot'), tourCard = $('dvcTourCard');
+  if (!root || !bar || !panel) { return; }
+  var busy = false, tourDone = false;
   var last = { q: '', mode: '5mark', modelId: '' };
+
+  function pageCtx() {
+    try {
+      var p = new URLSearchParams(location.search);
+      return { course: p.get('course') || '', subject: p.get('subject') || '' };
+    } catch (e) { return { course: '', subject: '' }; }
+  }
+  var ctx = pageCtx();
+  var EXAMPLES = ['Explain photosynthesis in 5 marks', 'Difference between mitosis and meiosis', 'What is federalism? Give a 10-mark answer'];
+  if (ctx.subject) { EXAMPLES.unshift('Important 5-mark questions of ' + ctx.subject.slice(0, 40)); }
 
   function addOption(sel, value, text) {
     var o = document.createElement('option');
     o.value = value; o.textContent = text; sel.appendChild(o);
   }
-  addOption(modelSel, 'auto', 'Auto (best available)');
+  addOption(modelSel, 'auto', 'Auto');
   MODELS.forEach(function (m) { addOption(modelSel, m.id, m.label); });
   MODES.forEach(function (m) { addOption(modeSel, m.id, m.label); });
   modeSel.value = '5mark';
@@ -1875,48 +1980,94 @@ CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant (floating chat) -->
     return out.join('');
   }
   function scrollDown() { logEl.scrollTop = logEl.scrollHeight; }
-  function el(cls, html) {
-    var d = document.createElement('div');
-    d.className = cls;
-    if (html !== undefined) { d.innerHTML = html; }
-    logEl.appendChild(d);
-    scrollDown();
+  function node(tag, cls, text) {
+    var d = document.createElement(tag);
+    if (cls) { d.className = cls; }
+    if (text !== undefined) { d.textContent = text; }
     return d;
   }
-  function addUser(text) { var d = el('dvc-msg dvc-user'); d.textContent = text; return d; }
-  function addNote(text) { var d = el('dvc-note'); d.textContent = text; return d; }
-  function addErr(text) { var d = el('dvc-msg dvc-err'); d.textContent = text; return d; }
-  function addTyping() { return el('dvc-msg dvc-bot', '<span class="dvc-dots"><span></span><span></span><span></span></span>'); }
-
-  function addBot(answer, metaText, withActions) {
-    var d = el('dvc-msg dvc-bot', md(answer));
-    if (metaText) {
-      var m = document.createElement('div');
-      m.className = 'dvc-meta'; m.textContent = metaText; d.appendChild(m);
+  function removeWelcome() {
+    var w = logEl.querySelector('.dvc-welcome');
+    if (w) { w.remove(); }
+  }
+  function addUser(text) { var d = node('div', 'dvc-msg dvc-user', text); logEl.appendChild(d); scrollDown(); return d; }
+  function addNote(text) { var d = node('div', 'dvc-note', text); logEl.appendChild(d); scrollDown(); return d; }
+  function addErr(text) { var d = node('div', 'dvc-msg dvc-err', text); logEl.appendChild(d); scrollDown(); return d; }
+  function botRow(working) {
+    var row = node('div', 'dvc-row');
+    var mark = node('span', 'dvc-mark' + (working ? ' dvc-working' : ''));
+    mark.innerHTML = SPARK;
+    var body = node('div', 'dvc-msg dvc-bot');
+    row.appendChild(mark); row.appendChild(body);
+    logEl.appendChild(row);
+    scrollDown();
+    return { row: row, body: body };
+  }
+  function addTyping() {
+    var r = botRow(true);
+    r.body.appendChild(node('span', 'dvc-think', 'Thinking...'));
+    return r.row;
+  }
+  function addBot(answer, meta, withActions) {
+    var r = botRow(false);
+    r.body.innerHTML = md(answer);
+    var items = [];
+    if (meta && meta.model) { items.push('Answered by ' + meta.model); }
+    if (meta && meta.cached) { items.push('Saved answer'); }
+    if (meta && typeof meta.remaining === 'number') { items.push(meta.remaining + ' new questions left today'); }
+    if (meta && meta.note) { items.push(meta.note); }
+    if (items.length) {
+      var m = node('div', 'dvc-meta');
+      items.forEach(function (t) { m.appendChild(node('span', '', t)); });
+      r.body.appendChild(m);
     }
     if (withActions) {
-      var a = document.createElement('div');
-      a.className = 'dvc-actions';
+      var a = node('div', 'dvc-actions');
       if (MODELS.length > 1) {
-        var b1 = document.createElement('button');
-        b1.type = 'button'; b1.className = 'dvc-pill'; b1.textContent = 'Try another model';
+        var b1 = node('button', 'dvc-pill', 'Try another model');
+        b1.type = 'button';
         b1.addEventListener('click', tryAnother);
         a.appendChild(b1);
       }
-      var b2 = document.createElement('button');
-      b2.type = 'button'; b2.className = 'dvc-pill'; b2.textContent = 'Copy';
+      var b2 = node('button', 'dvc-pill', 'Copy');
+      b2.type = 'button';
       b2.addEventListener('click', function () {
         try {
           navigator.clipboard.writeText(answer).then(function () { b2.textContent = 'Copied'; });
         } catch (e) { b2.textContent = 'Copy failed'; }
       });
       a.appendChild(b2);
-      d.appendChild(a);
+      r.body.appendChild(a);
     }
     scrollDown();
-    return d;
+    return r.row;
   }
 
+  /* ---- greeting screen ---- */
+  function showWelcome() {
+    var w = node('div', 'dvc-welcome');
+    w.appendChild(node('div', 'dvc-hello', 'Hello, ' + USER.name));
+    w.appendChild(node('div', 'dvc-sub', 'What would you like to study today?'));
+    EXAMPLES.slice(0, 3).forEach(function (ex) {
+      var b = node('button', 'dvc-sugg');
+      b.type = 'button';
+      b.appendChild(node('span', '', ex));
+      var ic = document.createElement('span');
+      ic.innerHTML = ARROW;
+      b.appendChild(ic);
+      b.addEventListener('click', function () { send(ex); });
+      w.appendChild(b);
+    });
+    logEl.appendChild(w);
+  }
+  function newChat() {
+    logEl.innerHTML = '';
+    last = { q: '', mode: modeSel.value || '5mark', modelId: '' };
+    showWelcome();
+    closeDrawer();
+  }
+
+  /* ---- history (kept per signed-in student, inside the menu) ---- */
   function loadHist() {
     try { var a = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(a) ? a : []; }
     catch (e) { return []; }
@@ -1929,40 +2080,64 @@ CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant (floating chat) -->
     histList.innerHTML = '';
     var items = loadHist();
     if (!items.length) {
-      var p = document.createElement('div');
-      p.className = 'dvc-note'; p.textContent = 'No past questions yet.';
-      histList.appendChild(p);
+      histList.appendChild(node('div', 'dvc-note', 'Your questions will appear here.'));
       return;
     }
     items.forEach(function (it) {
-      var b = document.createElement('button');
-      b.type = 'button'; b.className = 'dvc-hist-item';
-      var t = document.createElement('b'); t.textContent = it.q;
-      var s = document.createElement('span');
-      s.textContent = (it.m || 'AI') + ' \u2022 ' + new Date(it.t).toLocaleDateString();
-      b.appendChild(t); b.appendChild(s);
+      var b = node('button', 'dvc-hist-item');
+      b.type = 'button';
+      b.appendChild(node('b', '', it.q));
+      b.appendChild(node('span', '', (it.m || 'AI') + ', ' + new Date(it.t).toLocaleDateString()));
       b.addEventListener('click', function () {
-        histBox.classList.remove('dvc-open');
+        closeDrawer();
+        removeWelcome();
         addUser(it.q);
-        addBot(it.a, (it.m || 'AI') + ' \u2022 from your history', false);
+        addBot(it.a, { model: it.m, note: 'From your history' }, false);
       });
       histList.appendChild(b);
     });
   }
-
-  function pageCtx() {
-    try {
-      var p = new URLSearchParams(location.search);
-      return { course: p.get('course') || '', subject: p.get('subject') || '' };
-    } catch (e) { return { course: '', subject: '' }; }
+  function openDrawer() {
+    renderHist();
+    drawer.classList.add('dvc-open'); scrim.classList.add('dvc-open');
+    menuBtn.setAttribute('aria-expanded', 'true');
+  }
+  function closeDrawer() {
+    drawer.classList.remove('dvc-open'); scrim.classList.remove('dvc-open');
+    menuBtn.setAttribute('aria-expanded', 'false');
   }
 
+  /* ---- layout helpers (keyboard-safe on phones) ---- */
+  function syncBar() {
+    var h = bar.offsetHeight;
+    if (h > 0) { root.style.setProperty('--dvc-bar-h', h + 'px'); }
+  }
+  function syncViewport() {
+    var vv = window.visualViewport;
+    if (vv) {
+      var kb = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      root.style.setProperty('--dvc-kb', kb + 'px');
+      root.style.setProperty('--dvc-vh', vv.height + 'px');
+    }
+    syncBar();
+    if (!tour.hidden) { placeTour(); }
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+  }
+  window.addEventListener('resize', syncViewport);
+
+  /* ---- sending ---- */
   function send(q, modelId) {
     if (busy) { return; }
     q = (q || '').replace(/\s+/g, ' ').trim();
-    if (q.length < 3) { addNote('Please type a longer question.'); return; }
+    if (q.length < 3) { openSheet(); addNote('Please type a longer question.'); return; }
     busy = true; sendBtn.disabled = true;
-    histBox.classList.remove('dvc-open');
+    sendBtn.classList.remove('dvc-pulse');
+    openSheet();
+    closeDrawer();
+    removeWelcome();
     addUser(q);
     var typing = addTyping();
     var mode = modeSel.value || '5mark';
@@ -1983,10 +2158,7 @@ CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant (floating chat) -->
       typing.remove();
       if (d && d.ok) {
         last = { q: q, mode: mode, modelId: d.model_id || '' };
-        var meta = [d.model];
-        if (d.cached) { meta.push('saved answer'); }
-        if (typeof d.remaining === 'number') { meta.push(d.remaining + ' new questions left today'); }
-        addBot(d.answer, meta.join(' \u2022 '), true);
+        addBot(d.answer, { model: d.model, cached: d.cached, remaining: d.remaining }, true);
         saveHist({ q: q, a: d.answer, m: d.model, mode: mode, t: Date.now() });
       } else {
         addErr((d && d.error) || 'Something went wrong. Please try again.');
@@ -2008,51 +2180,117 @@ CHAT_WIDGET_HTML = r"""<!-- DU Vault study assistant (floating chat) -->
     send(last.q, MODELS[(i + 1) % MODELS.length].id);
   }
 
-  function openPanel() {
+  function autosize() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 110) + 'px';
+    syncBar();
+  }
+  function submit() {
+    var q = input.value;
+    if (busy) { return; }
+    if (q.trim().length < 3) { openSheet(); addNote('Please type a longer question.'); return; }
+    input.value = ''; autosize();
+    send(q);
+    try { if (window.matchMedia('(pointer: coarse)').matches) { input.blur(); } } catch (e) { /* ignore */ }
+  }
+
+  /* ---- conversation sheet ---- */
+  function openSheet() {
     panel.classList.add('dvc-open');
-    launcher.setAttribute('aria-expanded', 'true');
-    if (!welcomed) {
-      welcomed = true;
-      addNote('Ask any question from your DU syllabus. Choose Quick, 5-mark or 10-mark above.');
+    syncBar();
+    if (!logEl.children.length) { showWelcome(); }
+  }
+  function closeSheet() {
+    panel.classList.remove('dvc-open');
+    closeDrawer();
+  }
+
+  /* ---- first-time guide ---- */
+  var tourExample = EXAMPLES[0];
+  $('dvcTourTry').textContent = '\u201C' + tourExample + '\u201D';
+  function tourSeen() {
+    try { return localStorage.getItem(TOUR_KEY) === '1'; } catch (e) { return tourDone; }
+  }
+  function markTourSeen() {
+    tourDone = true;
+    try { localStorage.setItem(TOUR_KEY, '1'); } catch (e) { /* ignore */ }
+  }
+  function placeTour() {
+    var r = bar.getBoundingClientRect();
+    tourSpot.style.left = (r.left - 6) + 'px';
+    tourSpot.style.top = (r.top - 6) + 'px';
+    tourSpot.style.width = (r.width + 12) + 'px';
+    tourSpot.style.height = (r.height + 12) + 'px';
+    tourCard.style.bottom = (window.innerHeight - r.top + 20) + 'px';
+  }
+  function showTour() { tour.hidden = false; placeTour(); }
+  function endTour(tryIt) {
+    tour.hidden = true;
+    markTourSeen();
+    if (tryIt) {
+      input.value = tourExample;
+      autosize();
+      openSheet();
+      sendBtn.classList.add('dvc-pulse');
+      addNote('Now tap the arrow button to ask this question.');
+      try { input.focus(); } catch (e) { /* ignore */ }
     }
   }
-  function closePanel() {
-    panel.classList.remove('dvc-open');
-    histBox.classList.remove('dvc-open');
-    launcher.setAttribute('aria-expanded', 'false');
+  $('dvcTourGo').addEventListener('click', function () { endTour(true); });
+  $('dvcTourTry').addEventListener('click', function () { endTour(true); });
+  $('dvcTourSkip').addEventListener('click', function () { endTour(false); });
+  $('dvcTourCatch').addEventListener('click', function () { endTour(false); });
+
+  function pageReady() {
+    if (document.querySelector('.modal.active')) { return false; }
+    var viewer = document.getElementById('pdfViewerModal');
+    if (viewer && viewer.classList.contains('active')) { return false; }
+    var ld = document.getElementById('loading-screen');
+    if (ld) {
+      try { if (window.getComputedStyle(ld).visibility !== 'hidden') { return false; } } catch (e) { /* ignore */ }
+    }
+    return true;
   }
-  launcher.addEventListener('click', function () {
-    if (panel.classList.contains('dvc-open')) { closePanel(); } else { openPanel(); }
+  function tryTour(n) {
+    if (tourDone || tourSeen() || n > 45) { return; }
+    if (pageReady()) { showTour(); return; }
+    setTimeout(function () { tryTour(n + 1); }, 800);
+  }
+
+  /* ---- events ---- */
+  sendBtn.addEventListener('click', submit);
+  input.addEventListener('focus', function () { if (tour.hidden) { openSheet(); } });
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   });
-  $('dvcClose').addEventListener('click', closePanel);
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && panel.classList.contains('dvc-open')) { closePanel(); }
+  input.addEventListener('input', autosize);
+  menuBtn.addEventListener('click', function () {
+    if (drawer.classList.contains('dvc-open')) { closeDrawer(); } else { openDrawer(); }
   });
-  $('dvcHistBtn').addEventListener('click', function () {
-    renderHist(); histBox.classList.toggle('dvc-open');
-  });
-  $('dvcHistBack').addEventListener('click', function () { histBox.classList.remove('dvc-open'); });
+  scrim.addEventListener('click', closeDrawer);
+  $('dvcNew').addEventListener('click', newChat);
+  $('dvcClose').addEventListener('click', function () { closeSheet(); input.blur(); });
   $('dvcHistClear').addEventListener('click', function () {
     try { localStorage.removeItem(HIST_KEY); } catch (e) { /* ignore */ }
     renderHist();
   });
-
-  function submit() {
-    var q = input.value;
-    if (busy || q.trim().length < 3) { if (!busy) { addNote('Please type a longer question.'); } return; }
-    input.value = ''; input.style.height = 'auto';
-    send(q);
-  }
-  sendBtn.addEventListener('click', submit);
-  input.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
-  });
-  input.addEventListener('input', function () {
-    input.style.height = 'auto';
-    input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') { return; }
+    if (!tour.hidden) { endTour(false); }
+    else if (drawer.classList.contains('dvc-open')) { closeDrawer(); }
+    else if (panel.classList.contains('dvc-open')) { closeSheet(); }
   });
 
-  setTimeout(function () { launcher.classList.add('dvc-ready'); }, 900);
+  /* rotating placeholder so the box keeps suggesting questions */
+  var exi = 0;
+  setInterval(function () {
+    if (document.activeElement === input || input.value) { return; }
+    exi = (exi + 1) % EXAMPLES.length;
+    input.placeholder = 'Try: ' + EXAMPLES[exi];
+  }, 3500);
+
+  syncViewport();
+  setTimeout(function () { tryTour(0); }, 1200);
 })();
 </script>
 </div>
@@ -3506,7 +3744,7 @@ def render_index(admin: bool, q: str, course: str, sem: str, subject: str, notic
     content = content.replace("{admin_banner_html}", admin_banner_html)
     content = content.replace("{fab_controls}", fab_controls)
     content = content.replace("{main_view_content}", main_view_content)
-    chat_widget = chat_widget_html(admin)
+    chat_widget = chat_widget_html(admin, s_user)
     if chat_widget:
         head, sep, tail = content.rpartition("</body>")
         content = (head + chat_widget + sep + tail) if sep else (content + chat_widget)
