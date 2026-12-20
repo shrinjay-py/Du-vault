@@ -1322,18 +1322,23 @@ def init_db():
     conn.close()
 
 
-# ───────────────────────── VAULT ASSISTANT (Gemini first, OpenRouter as backup) ─────────────────────────
-# Render env vars:
-#   GEMINI_API_KEY      - key from Google AI Studio (tried first)
-#   GEMINI_MODEL        - model name(s) from your AI Studio rate-limit page, comma-separated (default below)
-#   OPENROUTER_API_KEY  - OpenRouter key (backup provider)
-#   OPENROUTER_MODELS   - comma-separated OpenRouter model ids (defaults below)
-#   CHATBOT_ENABLED     - set to 0 to switch the chatbot off
-#   CHAT_DAILY_CAP      - max OpenRouter requests per UTC day (free accounts get 50; default 45)
-#   GEMINI_DAILY_CAP    - optional daily cap for Gemini requests (0 = rely on Google's own limit replies)
-#   GEMINI_PER_MINUTE   - self-imposed Gemini requests per minute (default 10)
+# ───────────────────────── VAULT ASSISTANT (five free providers, word-by-word answers) ─────────────────────────
+# Render env vars. A provider only appears in the picker (and is only used) once its key is set:
+#   GEMINI_API_KEY, GEMINI_MODEL          - Google AI Studio; model names comma-separated, strongest first
+#   NVIDIA_API_KEY, NVIDIA_MODEL          - build.nvidia.com (free NVIDIA Developer Program)
+#   GROQ_API_KEY, GROQ_MODEL              - console.groq.com
+#   CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, CLOUDFLARE_MODEL - Workers AI
+#   OPENROUTER_API_KEY, OPENROUTER_MODELS - openrouter.ai
+#   CHATBOT_ENABLED       - set to 0 to switch the chatbot off
+#   <NAME>_DAILY_CAP      - optional per-provider daily request cap (GEMINI, NVIDIA, GROQ, CLOUDFLARE; OpenRouter uses CHAT_DAILY_CAP)
+#   <NAME>_PER_MINUTE     - self-imposed requests per minute per provider
+#   GROQ_REASONING / GEMINI_REASONING / NVIDIA_REASONING - optional reasoning effort (low, medium, high)
 #   CHAT_LIMIT_STUDENT / CHAT_LIMIT_ADMIN - fresh (non-saved) questions per signed-in person per day
 # The chatbot is only shown to, and only answers, signed-in students and the admin.
+import asyncio
+from fastapi.responses import StreamingResponse
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int((os.getenv(name) or "").strip() or default)
@@ -1341,31 +1346,61 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
-GEMINI_MODELS = [m.strip() for m in (os.getenv("GEMINI_MODEL") or "gemini-flash-lite-latest").split(",") if m.strip()]
-OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+def _model_list(env_name: str, default: str):
+    raw = (os.getenv(env_name) or "").strip() or default
+    out, seen = [], set()
+    for m in (x.strip() for x in raw.split(",")):
+        if m and m not in seen and re.fullmatch(r"[A-Za-z0-9_.:/@\-]{3,120}", m):
+            seen.add(m)
+            out.append(m)
+    return out
+
+
 CHATBOT_ENABLED = os.getenv("CHATBOT_ENABLED", "1") == "1"
-CHAT_DAILY_CAP = _env_int("CHAT_DAILY_CAP", 45)
-GEMINI_DAILY_CAP = _env_int("GEMINI_DAILY_CAP", 0)
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
+GEMINI_MODELS = _model_list("GEMINI_MODEL", "gemini-flash-lite-latest")
+NVIDIA_API_KEY = (os.getenv("NVIDIA_API_KEY") or "").strip()
+NVIDIA_MODELS = _model_list("NVIDIA_MODEL", "nvidia/nemotron-3-super-120b-a12b,openai/gpt-oss-20b")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
+GROQ_MODELS = _model_list("GROQ_MODEL", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b")
+_cf_id = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+CLOUDFLARE_ACCOUNT_ID = _cf_id if re.fullmatch(r"[A-Za-z0-9]{8,64}", _cf_id) else ""
+CLOUDFLARE_API_TOKEN = (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+CLOUDFLARE_MODELS = _model_list("CLOUDFLARE_MODEL", "@cf/openai/gpt-oss-120b,@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+OPENROUTER_API_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+CHAT_MODELS = [
+    {"id": m}
+    for m in _model_list(
+        "OPENROUTER_MODELS",
+        "nvidia/nemotron-3-ultra-550b-a55b:free,meta/muse-ember-1.1:free,perplexity/pplx-decider-v1.3:free,"
+        "recursive/flint-v1.1:free,perplexity/pplx-decider-flash-v1.3:free,nvidia/nemotron-3.5-super-vl:free",
+    )
+]
+
+CHAT_DAILY_CAP = _env_int("CHAT_DAILY_CAP", 45)  # OpenRouter free accounts get 50 requests a day
+GEMINI_DAILY_CAP = _env_int("GEMINI_DAILY_CAP", 0)  # 0 = rely on the provider's own limit replies
+NVIDIA_DAILY_CAP = _env_int("NVIDIA_DAILY_CAP", 0)
+GROQ_DAILY_CAP = _env_int("GROQ_DAILY_CAP", 120)  # Groq free tier: about 200,000 tokens a day per model
+CLOUDFLARE_DAILY_CAP = _env_int("CLOUDFLARE_DAILY_CAP", 100)  # Workers AI free tier: 10,000 Neurons a day
 GEMINI_PER_MINUTE = _env_int("GEMINI_PER_MINUTE", 10)
+NVIDIA_PER_MINUTE = _env_int("NVIDIA_PER_MINUTE", 30)
+GROQ_PER_MINUTE = _env_int("GROQ_PER_MINUTE", 5)  # Groq free tier: about 8,000 tokens a minute
+CLOUDFLARE_PER_MINUTE = _env_int("CLOUDFLARE_PER_MINUTE", 30)
+OPENROUTER_PER_MINUTE = 18  # OpenRouter allows 20 requests/minute on free models
+GROQ_REASONING = (os.getenv("GROQ_REASONING") if os.getenv("GROQ_REASONING") is not None else "low").strip()
+GEMINI_REASONING = (os.getenv("GEMINI_REASONING") or "").strip()
+NVIDIA_REASONING = (os.getenv("NVIDIA_REASONING") or "").strip()
 CHAT_LIMIT_STUDENT = _env_int("CHAT_LIMIT_STUDENT", 20)
 CHAT_LIMIT_ADMIN = _env_int("CHAT_LIMIT_ADMIN", 60)
-CHAT_PER_MINUTE_CAP = 18  # OpenRouter allows 20 requests/minute on free models
-CHAT_MAX_ATTEMPTS = 3  # models tried per question (every attempt can use up free quota)
+CHAT_MAX_ATTEMPTS = 4  # providers tried per question in Auto mode (every attempt can use up free quota)
+CHAT_MAX_ATTEMPTS_PICKED = 2  # models tried when the student picked one provider
 CHAT_MAX_QUESTION = 600
 CHAT_TOTAL_BUDGET = 55.0  # seconds allowed for one question, all attempts included
 CHAT_CACHE_MAX_ROWS = 20000
 CHAT_HISTORY_CONTEXT = 6  # earlier messages sent along so follow-ups make sense
 CHAT_HISTORY_PAGE = 100
-
-CHAT_DEFAULT_MODELS = [
-    ("meta/muse-ember-1.1:free", "Muse Ember 1.1"),
-    ("nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra"),
-    ("perplexity/pplx-decider-flash-v1.3:free", "Decider Flash 1.3"),
-    ("perplexity/pplx-decider-v1.3:free", "Decider 1.3"),
-    ("recursive/flint-v1.1:free", "Flint 1.1"),
-    ("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL"),
-]
+CHAT_PROVIDER_ORDER = ["gemini", "nvidia", "groq", "cloudflare", "openrouter"]  # Auto mode order
+CHAT_PROVIDER_LABELS = {"gemini": "Gemini", "nvidia": "NVIDIA", "groq": "Groq", "cloudflare": "Cloudflare", "openrouter": "OpenRouter"}
 
 # mode -> (label, style hint for the model, max_tokens)
 CHAT_MODES = {
@@ -1379,50 +1414,63 @@ CHAT_IDENTITY_ANSWER = (
     "Ask me any question from your syllabus and I'll give you a clear, exam-ready answer."
 )
 
-
-def _load_chat_models():
-    defaults = [{"id": i, "label": l} for i, l in CHAT_DEFAULT_MODELS]
-    raw = (os.getenv("OPENROUTER_MODELS") or "").strip()
-    if not raw:
-        return defaults
-    out, seen = [], set()
-    for mid in (m.strip() for m in raw.split(",")):
-        if not mid or mid in seen or not re.fullmatch(r"[A-Za-z0-9_.:/\-]{3,120}", mid):
-            continue
-        seen.add(mid)
-        out.append({"id": mid, "label": mid})
-    return out or defaults
-
-
-CHAT_MODELS = _load_chat_models()
-
 _CHAT_LOCK = threading.Lock()
 _CHAT_USAGE = {}  # person key -> [utc day, fresh questions used]
 _CHAT_LAST = {}  # person key -> time of last request
 _CHAT_BAD = {}  # (provider, model id or "*") -> time until which it is skipped
-_CHAT_PROV = {
-    "gemini": {"day": "", "count": 0, "recent": []},
-    "openrouter": {"day": "", "count": 0, "recent": []},
-}
-_CHAT_DONE = OrderedDict()  # (person key, request id) -> (payload, status, time)
+_CHAT_PROV = {p: {"day": "", "count": 0, "recent": []} for p in CHAT_PROVIDER_ORDER}
+_CHAT_DONE = OrderedDict()  # (person key, request id) -> (event, status, time)
 _CHAT_INFLIGHT = set()
+_CHAT_WORKERS = threading.BoundedSemaphore(60)  # most answers being generated at the same moment
+
+
+def _prov_enabled(p: str) -> bool:
+    if p == "gemini":
+        return bool(GEMINI_API_KEY and GEMINI_MODELS)
+    if p == "nvidia":
+        return bool(NVIDIA_API_KEY and NVIDIA_MODELS)
+    if p == "groq":
+        return bool(GROQ_API_KEY and GROQ_MODELS)
+    if p == "cloudflare":
+        return bool(CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN and CLOUDFLARE_MODELS)
+    if p == "openrouter":
+        return bool(OPENROUTER_API_KEY and CHAT_MODELS)
+    return False
+
+
+def _prov_models(p: str):
+    if p == "openrouter":
+        return [m["id"] for m in CHAT_MODELS]
+    return {"gemini": GEMINI_MODELS, "nvidia": NVIDIA_MODELS, "groq": GROQ_MODELS, "cloudflare": CLOUDFLARE_MODELS}.get(p, [])
+
+
+def _prov_cap(p: str) -> int:
+    return {"gemini": GEMINI_DAILY_CAP, "nvidia": NVIDIA_DAILY_CAP, "groq": GROQ_DAILY_CAP, "cloudflare": CLOUDFLARE_DAILY_CAP, "openrouter": CHAT_DAILY_CAP}.get(p, 0)
+
+
+def _prov_rpm(p: str) -> int:
+    return {"gemini": GEMINI_PER_MINUTE, "nvidia": NVIDIA_PER_MINUTE, "groq": GROQ_PER_MINUTE, "cloudflare": CLOUDFLARE_PER_MINUTE, "openrouter": OPENROUTER_PER_MINUTE}.get(p, 0)
+
+
+def _chat_enabled_providers():
+    return [p for p in CHAT_PROVIDER_ORDER if _prov_enabled(p)]
 
 
 def _chat_available() -> bool:
-    return CHATBOT_ENABLED and bool(GEMINI_API_KEY or OPENROUTER_API_KEY)
+    return CHATBOT_ENABLED and bool(_chat_enabled_providers())
 
 
-def _chat_providers():
+def _chat_providers(only=None):
     out = []
-    if GEMINI_API_KEY:
-        out += [{"provider": "gemini", "id": m} for m in GEMINI_MODELS]
-    if OPENROUTER_API_KEY:
-        out += [{"provider": "openrouter", "id": m["id"]} for m in CHAT_MODELS]
+    for p in _chat_enabled_providers():
+        if only and p != only:
+            continue
+        out += [{"provider": p, "id": m} for m in _prov_models(p)]
     return out
 
 
-if CHATBOT_ENABLED and not (GEMINI_API_KEY or OPENROUTER_API_KEY):
-    log.warning("Neither GEMINI_API_KEY nor OPENROUTER_API_KEY is set; the Vault Assistant is hidden")
+if CHATBOT_ENABLED and not _chat_enabled_providers():
+    log.warning("No AI provider key is set (GEMINI, NVIDIA, GROQ, CLOUDFLARE or OPENROUTER); the Vault Assistant is hidden")
 
 
 def init_chat_table():
@@ -1468,7 +1516,11 @@ def init_chat_table():
             question TEXT NOT NULL,
             answer TEXT,
             source TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            provider TEXT,
+            model TEXT,
+            ms_first INTEGER,
+            ms_total INTEGER
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_chat_audit_user ON du_chat_audit(user_key, id)",
@@ -1478,6 +1530,12 @@ def init_chat_table():
         cur = conn.cursor()
         for sql in stmts:
             cur.execute(sql)
+        conn.commit()
+        cur.execute("PRAGMA table_info(du_chat_audit)")
+        have = {str(r[1]) for r in cur.fetchall()}
+        for col, typ in (("provider", "TEXT"), ("model", "TEXT"), ("ms_first", "INTEGER"), ("ms_total", "INTEGER")):
+            if col not in have:
+                cur.execute(f"ALTER TABLE du_chat_audit ADD COLUMN {col} {typ}")
         conn.commit()
         conn.close()
     except Exception as exc:
@@ -1570,8 +1628,7 @@ def _chat_quota_refund(key: str):
 
 def _chat_gate(provider: str) -> str:
     """Reserve one request with a provider. Returns "" if allowed, else "daily" / "minute"."""
-    cap = CHAT_DAILY_CAP if provider == "openrouter" else GEMINI_DAILY_CAP
-    per_min = CHAT_PER_MINUTE_CAP if provider == "openrouter" else GEMINI_PER_MINUTE
+    cap, per_min = _prov_cap(provider), _prov_rpm(provider)
     now = time.time()
     day = _chat_day()
     with _CHAT_LOCK:
@@ -1594,13 +1651,14 @@ def _chat_exhaust_today(provider: str):
     with _CHAT_LOCK:
         st = _CHAT_PROV[provider]
         st["day"] = _chat_day()
-        st["count"] = max(st["count"], CHAT_DAILY_CAP if provider == "openrouter" else 10**9)
+        cap = _prov_cap(provider)
+        st["count"] = max(st["count"], cap if cap > 0 else 10**9)
 
 
 def _chat_secs_to_reset(provider: str) -> int:
     now = time.time()
     day = 86400
-    offset = 0 if provider == "openrouter" else 8 * 3600  # Google resets at midnight Pacific (about 08:00 UTC)
+    offset = 8 * 3600 if provider == "gemini" else 0  # Google resets at midnight Pacific (about 08:00 UTC)
     nxt = ((now - offset) // day + 1) * day + offset
     return int(max(60, min(day, nxt - now)))
 
@@ -1620,7 +1678,7 @@ def _chat_cooldown(provider: str, status: int, kind: str):
     if kind == "auth":
         return "provider", 3600
     if kind == "daily":
-        return ("provider" if provider == "openrouter" else "model"), _chat_secs_to_reset(provider)
+        return ("provider" if provider in ("openrouter", "groq", "cloudflare") else "model"), _chat_secs_to_reset(provider)
     if status == 429:
         return "model", 65
     if status in (400, 404):
@@ -1633,20 +1691,33 @@ def _chat_mark(provider: str, model_id: str, scope: str, secs: int):
         _CHAT_BAD[(provider, "*" if scope == "provider" else model_id)] = time.time() + secs
 
 
-def _chat_order(alt: int):
+def _chat_order(alt: int, only=None):
+    """Models to try, best first.
+    Auto mode: the best healthy model of each provider, provider by provider in Auto order.
+    A picked provider: only that provider's own models, best first."""
     now = time.time()
-    allp = _chat_providers()
     with _CHAT_LOCK:
-        cands = [
-            p for p in allp
-            if _CHAT_BAD.get((p["provider"], "*"), 0.0) <= now and _CHAT_BAD.get((p["provider"], p["id"]), 0.0) <= now
-        ]
-    if not cands:
-        cands = allp
+        def healthy(p, m):
+            return _CHAT_BAD.get((p, "*"), 0.0) <= now and _CHAT_BAD.get((p, m), 0.0) <= now
+
+        if only:
+            cands = [{"provider": only, "id": m} for m in _prov_models(only) if healthy(only, m)]
+        else:
+            cands = []
+            for p in _chat_enabled_providers():
+                for m in _prov_models(p):
+                    if healthy(p, m):
+                        cands.append({"provider": p, "id": m})
+                        break
+    if not cands:  # everything is resting: try the best model of each provider anyway
+        if only:
+            cands = [{"provider": only, "id": m} for m in _prov_models(only)]
+        else:
+            cands = [{"provider": p, "id": _prov_models(p)[0]} for p in _chat_enabled_providers()]
     if alt and cands:
         k = alt % len(cands)
         cands = cands[k:] + cands[:k]
-    return cands[:CHAT_MAX_ATTEMPTS]
+    return cands[: (CHAT_MAX_ATTEMPTS_PICKED if only else CHAT_MAX_ATTEMPTS)]
 
 
 def _chat_clip(text, limit: int) -> str:
@@ -1705,13 +1776,13 @@ def _chat_messages(question: str, course: str, subject: str, mode: str, history)
 _CHAT_IDENTITY_Q = re.compile(
     r"\bwho\s+(?:are|r)\s+(?:you|u)\b|\bwhat\s+(?:are|r)\s+(?:you|u)\b|\bwho\s+(?:made|created|built|developed|trained|owns?)\s+(?:you|u)\b"
     r"|\bwhich\s+(?:ai|model|llm|company|bot)\b|\bwhat\s+(?:ai|model|llm)\b"
-    r"|\b(?:are|r)\s+(?:you|u)\s+(?:a\s+|an\s+)?(?:chat\s?gpt|gpt|gemini|claude|llama|openai|google|ai|bot|human|real|robot)\b"
+    r"|\b(?:are|r)\s+(?:you|u)\s+(?:a\s+|an\s+)?(?:chat\s?gpt|gpt|gemini|claude|llama|openai|google|groq|ai|bot|human|real|robot)\b"
     r"|\byour\s+name\b|\bwho\s+is\s+this\b|\b(?:tum|aap|tu)\s+kaun\b|\btumhara\s+naam\b|\baapka\s+naam\b",
     re.I,
 )
 _CHAT_LEAK = re.compile(
-    r"\b(?:i\s*am|i'm|i\s+was|my\s+name\s+is|as\s+an?)\b[^.\n]{0,60}\b(?:gemini|chat\s?gpt|gpt[-\s]?\d|openai|anthropic|claude|llama|meta\s+ai|mistral|qwen|deepseek|nemotron|nvidia|perplexity|openrouter|google|muse\s+ember|decider|flint)\b"
-    r"|\b(?:trained|created|developed|built|made)\s+by\s+(?:google|openai|anthropic|meta|nvidia|perplexity|mistral|openrouter|deepmind)\b",
+    r"\b(?:i\s*am|i'm|i\s+was|my\s+name\s+is|as\s+an?)\b[^.\n]{0,60}\b(?:gemini|chat\s?gpt|gpt[-\s]?\d|gpt-oss|openai|anthropic|claude|llama|meta\s+ai|mistral|qwen|deepseek|nemotron|nvidia|perplexity|openrouter|groq|cloudflare|google|muse\s+ember|decider|flint)\b"
+    r"|\b(?:trained|created|developed|built|made)\s+by\s+(?:google|openai|anthropic|meta|nvidia|perplexity|mistral|openrouter|groq|cloudflare|deepmind)\b",
     re.I,
 )
 
@@ -1720,58 +1791,168 @@ def _chat_is_identity_question(question: str) -> bool:
     return len(question) <= 70 and bool(_CHAT_IDENTITY_Q.search(question))
 
 
-def _chat_extract_text(data) -> str:
-    try:
-        content = data["choices"][0]["message"].get("content")
-    except Exception:
-        return ""
-    if isinstance(content, list):
-        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-    if not isinstance(content, str):
-        return ""
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I).strip()
-    return content[:8000]
+class LLMFail(Exception):
+    def __init__(self, status: int, detail: str = ""):
+        super().__init__(f"{status} {detail[:120]}")
+        self.status = status
+        self.detail = detail or ""
 
 
-def _llm_call(provider: str, model_id: str, messages, max_tokens: int, timeout: float):
-    """Returns (text or None, http status or 0, detail). Both providers speak the OpenAI chat format."""
-    if provider == "gemini":
-        url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-        headers = {"Authorization": f"Bearer {GEMINI_API_KEY}"}
+class _ThinkFilter:
+    """Hides <think>...</think> blocks that some models print, even when the tags arrive split across chunks."""
+
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self):
+        self.buf = ""
+        self.inside = False
+
+    def feed(self, piece: str) -> str:
+        self.buf += piece
+        out = ""
+        while True:
+            if self.inside:
+                i = self.buf.find(self.CLOSE)
+                if i < 0:
+                    keep = len(self.CLOSE) - 1
+                    self.buf = self.buf[-keep:]
+                    return out
+                self.buf = self.buf[i + len(self.CLOSE):]
+                self.inside = False
+                continue
+            i = self.buf.find(self.OPEN)
+            if i >= 0:
+                out += self.buf[:i]
+                self.buf = self.buf[i + len(self.OPEN):]
+                self.inside = True
+                continue
+            hold = 0
+            for k in range(min(len(self.OPEN) - 1, len(self.buf)), 0, -1):
+                if self.OPEN.startswith(self.buf[-k:]):
+                    hold = k
+                    break
+            out += self.buf[: len(self.buf) - hold]
+            self.buf = self.buf[len(self.buf) - hold:]
+            return out
+
+    def flush(self) -> str:
+        rest = "" if self.inside else self.buf
+        self.buf = ""
+        return rest
+
+
+def _prov_reasoning(prov: str, model_id: str) -> str:
+    if prov == "groq":
+        return GROQ_REASONING if "gpt-oss" in model_id else ""
+    if prov == "gemini":
+        return GEMINI_REASONING
+    if prov == "nvidia":
+        return NVIDIA_REASONING
+    return ""
+
+
+def _llm_request(prov: str, model_id: str, messages, max_tokens: int):
+    headers = {"Content-Type": "application/json", "User-Agent": "DU-PYQ-Vault/1.0"}
+    payload = {"messages": messages, "max_tokens": max_tokens, "temperature": 0.4, "stream": True}
+    if prov == "cloudflare":
+        url = f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/{model_id}"
+        headers["Authorization"] = f"Bearer {CLOUDFLARE_API_TOKEN}"
     else:
-        url = "https://openrouter.ai/api/v1/chat/completions"
-        headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}", "X-Title": "DU PYQ Vault"}
-    headers.update({"Content-Type": "application/json", "User-Agent": "DU-PYQ-Vault/1.0"})
-    payload = {"model": model_id, "messages": messages, "max_tokens": max_tokens, "temperature": 0.4}
+        url, key = {
+            "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", GEMINI_API_KEY),
+            "nvidia": ("https://integrate.api.nvidia.com/v1/chat/completions", NVIDIA_API_KEY),
+            "groq": ("https://api.groq.com/openai/v1/chat/completions", GROQ_API_KEY),
+            "openrouter": ("https://openrouter.ai/api/v1/chat/completions", OPENROUTER_API_KEY),
+        }[prov]
+        headers["Authorization"] = f"Bearer {key}"
+        payload["model"] = model_id
+        if prov == "openrouter":
+            headers["X-Title"] = "DU PYQ Vault"
+    effort = _prov_reasoning(prov, model_id)
+    if effort:
+        payload["reasoning_effort"] = effort
+    return url, headers, payload
+
+
+def _delta_text(obj) -> str:
+    """Text carried by one streamed chunk (OpenAI-style choices[].delta.content, or Cloudflare's response field)."""
+    if not isinstance(obj, dict):
+        return ""
+    ch = obj.get("choices")
+    if isinstance(ch, list) and ch and isinstance(ch[0], dict):
+        d = ch[0].get("delta") or {}
+        c = d.get("content") if isinstance(d, dict) else None
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return "".join(p.get("text", "") for p in c if isinstance(p, dict))
+        return ""
+    if isinstance(obj.get("response"), str):
+        return obj["response"]
+    r = obj.get("result")
+    if isinstance(r, dict) and isinstance(r.get("response"), str):
+        return r["response"]
+    return ""
+
+
+def _llm_stream(prov: str, model_id: str, messages, max_tokens: int, timeout: float):
+    """Generator of text pieces as the model writes them. Raises LLMFail if the call fails."""
+    url, headers, payload = _llm_request(prov, model_id, messages, max_tokens)
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(2_000_000)
-        data = json.loads(raw.decode("utf-8", errors="replace"))
+        resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         body = ""
         try:
             body = exc.read().decode("utf-8", errors="ignore")[:600]
         except Exception:
             pass
-        log.warning("%s %s -> HTTP %s %s", provider, model_id, exc.code, body[:300])
-        return None, exc.code, body
+        log.warning("%s %s -> HTTP %s %s", prov, model_id, exc.code, body[:300])
+        raise LLMFail(exc.code, body)
     except Exception as exc:
-        log.warning("%s %s failed: %s", provider, model_id, exc)
-        return None, 0, str(exc)
-    if isinstance(data, list) and data:
-        data = data[0]
-    if isinstance(data, dict) and data.get("error"):
-        err = data["error"]
-        code = err.get("code") if isinstance(err, dict) else 0
-        detail = (err if isinstance(err, str) else json.dumps(err))[:600]
-        log.warning("%s %s returned error body: %s", provider, model_id, detail[:300])
-        return None, code if isinstance(code, int) else 0, detail
-    text = _chat_extract_text(data)
-    if not text:
-        log.warning("%s %s returned an empty answer", provider, model_id)
-        return None, 0, "empty answer"
-    return text, 200, ""
+        log.warning("%s %s failed: %s", prov, model_id, exc)
+        raise LLMFail(0, str(exc))
+    got = False
+    other = ""
+    try:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line or line.startswith(":"):
+                continue
+            if not line.startswith("data:"):
+                if len(other) < 600:
+                    other += line[:300]
+                continue
+            line = line[5:].strip()
+            if line == "[DONE]":
+                break
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, list) and obj:
+                obj = obj[0]
+            if isinstance(obj, dict) and obj.get("error"):
+                err = obj["error"]
+                code = err.get("code") if isinstance(err, dict) else 0
+                raise LLMFail(code if isinstance(code, int) else 0, (err if isinstance(err, str) else json.dumps(err))[:600])
+            piece = _delta_text(obj)
+            if piece:
+                got = True
+                yield piece
+    except LLMFail:
+        raise
+    except Exception as exc:
+        log.warning("%s %s stream broke: %s", prov, model_id, exc)
+        raise LLMFail(0, str(exc))
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if not got:
+        log.warning("%s %s returned an empty answer %s", prov, model_id, other[:200])
+        raise LLMFail(0, other or "empty answer")
 
 
 def _chat_cache_put(qhash, subject, mode, question, answer, provider, model_id):
@@ -1794,7 +1975,7 @@ def _chat_cache_put(qhash, subject, mode, question, answer, provider, model_id):
             log.warning("chat cache trim failed: %s", exc)
 
 
-def _chat_record(user, question, answer, mode, subject, course, source):
+def _chat_record(user, question, answer, mode, subject, course, source, provider="", model="", ms_first=None, ms_total=None):
     """Save the question in the student's own history and in the admin track record."""
     ts = _chat_now()
     _chat_exec(
@@ -1802,53 +1983,33 @@ def _chat_record(user, question, answer, mode, subject, course, source):
         (user["key"], question, answer, mode, subject, ts),
     )
     _chat_exec(
-        "INSERT INTO du_chat_audit (user_key, user_id, user_name, user_email, course, subject, mode, question, answer, source, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (user["key"], user["uid"], user["name"], user["email"], course or user["course"], subject, mode, question, answer, source, ts),
+        "INSERT INTO du_chat_audit (user_key, user_id, user_name, user_email, course, subject, mode, question, answer, source, created_at, provider, model, ms_first, ms_total) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (user["key"], user["uid"], user["name"], user["email"], course or user["course"], subject, mode, question, answer, source, ts, provider, model, ms_first, ms_total),
     )
 
 
-def _chat_remember(rid_key, payload, status):
+def _chat_remember(rid_key, event, status):
     now = time.time()
     with _CHAT_LOCK:
-        _CHAT_DONE[rid_key] = (payload, status, now)
+        _CHAT_DONE[rid_key] = (event, status, now)
         while len(_CHAT_DONE) > 2000 or (_CHAT_DONE and now - next(iter(_CHAT_DONE.values()))[2] > 900):
             _CHAT_DONE.popitem(last=False)
 
 
-def _chat_handle(request: Request, data: dict):
-    user = _chat_user(request)
-    if user is None:
-        return {"ok": False, "error": "Please sign in to use the Vault Assistant."}, 401
-    key = user["key"]
-
-    rid = str(data.get("rid") or "")
-    rid_key = None
-    if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", rid):
-        rid_key = (key, rid)
-        with _CHAT_LOCK:
-            done = _CHAT_DONE.get(rid_key)
-            if done:
-                return done[0], done[1]
-            if rid_key in _CHAT_INFLIGHT:
-                return {"ok": False, "busy": True, "error": "Still working on your question."}, 409
-            _CHAT_INFLIGHT.add(rid_key)
-    try:
-        payload, status = _chat_answer(user, data)
-        if rid_key and status == 200:
-            _chat_remember(rid_key, payload, status)
-        return payload, status
-    finally:
-        if rid_key:
-            with _CHAT_LOCK:
-                _CHAT_INFLIGHT.discard(rid_key)
+def _ev_err(msg: str, status: int, **extra):
+    ev = {"t": "err", "ok": False, "error": msg, "status": status}
+    ev.update(extra)
+    return ev
 
 
-def _chat_answer(user: dict, data: dict):
+def _chat_core(user: dict, data: dict):
+    """Answer one question. Yields events: {"t":"d","x":text}, {"t":"reset"}, {"t":"done",...} or {"t":"err",...}."""
     key, limit = user["key"], user["limit"]
     question = clean_text(str(data.get("question") or ""), CHAT_MAX_QUESTION)
     if len(question) < 3:
-        return {"ok": False, "error": "Please type a longer question."}, 400
+        yield _ev_err("Please type a longer question.", 400)
+        return
     mode = str(data.get("mode") or "5mark")
     if mode not in CHAT_MODES:
         mode = "5mark"
@@ -1859,18 +2020,23 @@ def _chat_answer(user: dict, data: dict):
         alt = max(0, min(int(data.get("alt") or 0), 9))
     except (TypeError, ValueError):
         alt = 0
+    choice = str(data.get("provider") or "auto").lower()
+    explicit = choice if choice in _chat_enabled_providers() else ""
+    label = CHAT_PROVIDER_LABELS.get(explicit, "")
 
     if _chat_too_fast(key):
-        return {"ok": False, "error": "You are sending questions too fast. Please wait a couple of seconds."}, 429
+        yield _ev_err("You are sending questions too fast. Please wait a couple of seconds.", 429)
+        return
 
     # "who are you?" is answered directly: no AI request, so no other brand can ever show up
     if _chat_is_identity_question(question):
         _chat_record(user, question, CHAT_IDENTITY_ANSWER, mode, subject, course, "identity")
-        return {"ok": True, "answer": CHAT_IDENTITY_ANSWER, "cached": False, "remaining": None}, 200
+        yield {"t": "done", "ok": True, "answer": CHAT_IDENTITY_ANSWER, "cached": False, "remaining": None}
+        return
 
-    use_cache = not history and alt == 0
+    can_store = not history and alt == 0
     qhash = _chat_hash(question, subject, mode)
-    if use_cache:
+    if can_store and not explicit:  # a picked provider always gets a fresh answer from that provider
         try:
             rows = _q("SELECT answer FROM du_chat_cache WHERE q_hash = ?", (qhash,))
         except Exception as exc:
@@ -1880,22 +2046,22 @@ def _chat_answer(user: dict, data: dict):
             _chat_exec("UPDATE du_chat_cache SET hits = hits + 1 WHERE q_hash = ?", (qhash,))
             _chat_record(user, question, rows[0][0], mode, subject, course, "saved")
             log.info("CHAT saved-answer mode=%s who=%s", mode, key)
-            return {"ok": True, "answer": rows[0][0], "cached": True, "remaining": None}, 200
+            yield {"t": "done", "ok": True, "answer": rows[0][0], "cached": True, "remaining": None}
+            return
 
     if not _chat_providers():
-        return {"ok": False, "error": "The Vault Assistant is not available right now."}, 503
+        yield _ev_err("The Vault Assistant is not available right now.", 503)
+        return
     allowed, remaining = _chat_quota_take(key, limit)
     if not allowed:
-        return {
-            "ok": False,
-            "error": f"Daily limit reached ({limit} new questions per day). Saved answers still work. Please try again tomorrow.",
-        }, 429
+        yield _ev_err(f"Daily limit reached ({limit} new questions per day). Saved answers still work. Please try again tomorrow.", 429)
+        return
 
     messages = _chat_messages(question, course, subject, mode, history)
     max_tokens = CHAT_MODES[mode][2]
     started = time.time()
     reasons = set()
-    for cand in _chat_order(alt):
+    for cand in _chat_order(alt, explicit or None):
         prov, model_id = cand["provider"], cand["id"]
         left = CHAT_TOTAL_BUDGET - (time.time() - started)
         if left < 5:
@@ -1904,25 +2070,60 @@ def _chat_answer(user: dict, data: dict):
         if gate:
             reasons.add(gate)
             continue
-        text, status, detail = _llm_call(prov, model_id, messages, max_tokens, min(30.0, left))
-        if text:
-            if _CHAT_LEAK.search(text):
-                text = CHAT_IDENTITY_ANSWER
-            if use_cache:
-                _chat_cache_put(qhash, subject, mode, question, text, prov, model_id)
-            _chat_record(user, question, text, mode, subject, course, "ai")
-            log.info("CHAT ok provider=%s mode=%s who=%s followup=%s", prov, mode, key, bool(history))
-            return {"ok": True, "answer": text, "cached": False, "remaining": remaining}, 200
-        kind = _chat_failure_kind(prov, status, detail)
-        scope, secs = _chat_cooldown(prov, status, kind)
-        _chat_mark(prov, model_id, scope, secs)
-        reasons.add(kind)
-        if kind == "daily" and prov == "openrouter":
-            _chat_exhaust_today(prov)
-        elif kind == "auth":
-            log.error("%s rejected the API key or the account has a credit problem", prov)
+        flt, pieces, emitted, t_first = _ThinkFilter(), [], False, None
+        try:
+            for raw in _llm_stream(prov, model_id, messages, max_tokens, min(30.0, left)):
+                vis = flt.feed(raw)
+                if vis:
+                    if t_first is None:
+                        t_first = time.time()
+                    pieces.append(vis)
+                    emitted = True
+                    yield {"t": "d", "x": vis}
+            tail = flt.flush()
+            if tail:
+                if t_first is None:
+                    t_first = time.time()
+                pieces.append(tail)
+                emitted = True
+                yield {"t": "d", "x": tail}
+            text = "".join(pieces).strip()
+            if not text:
+                raise LLMFail(0, "empty answer")
+        except LLMFail as f:
+            kind = _chat_failure_kind(prov, f.status, f.detail)
+            scope, secs = _chat_cooldown(prov, f.status, kind)
+            _chat_mark(prov, model_id, scope, secs)
+            reasons.add(kind)
+            if kind == "daily" and scope == "provider":
+                _chat_exhaust_today(prov)
+            elif kind == "auth":
+                log.error("%s rejected the API key or the account has a credit problem", prov)
+            if emitted:
+                yield {"t": "reset"}
+            continue
+        now = time.time()
+        if _CHAT_LEAK.search(text):
+            text = CHAT_IDENTITY_ANSWER
+        ms_first = int((t_first - started) * 1000) if t_first else None
+        ms_total = int((now - started) * 1000)
+        if can_store:
+            _chat_cache_put(qhash, subject, mode, question, text, prov, model_id)
+        _chat_record(user, question, text, mode, subject, course, "ai", prov, model_id, ms_first, ms_total)
+        log.info("CHAT ok provider=%s model=%s mode=%s who=%s followup=%s first=%sms total=%sms", prov, model_id, mode, key, bool(history), ms_first, ms_total)
+        yield {"t": "done", "ok": True, "answer": text, "cached": False, "remaining": remaining}
+        return
 
     _chat_quota_refund(key)
+    if explicit:
+        if "daily" in reasons:
+            msg = f"Today's free limit for {label} is used up. Try Auto or another provider."
+        elif "auth" in reasons and len(reasons) == 1:
+            msg = f"{label} is not working right now. Try Auto or another provider."
+        else:
+            msg = f"{label} is busy right now. Try Auto or another provider."
+        yield _ev_err(msg, 503, **{"switch": True})
+        return
     if "auth" in reasons and len(reasons) == 1:
         msg = "The Vault Assistant is not available right now. Please tell the admin."
     elif "daily" in reasons and len(reasons) == 1:
@@ -1931,7 +2132,50 @@ def _chat_answer(user: dict, data: dict):
         msg = "Many students are asking right now. Please try again in a minute."
     else:
         msg = "The Vault Assistant is busy right now. Please try again in a few minutes."
-    return {"ok": False, "error": msg}, 503
+    yield _ev_err(msg, 503)
+
+
+def _chat_events(user: dict, data: dict):
+    """_chat_core plus protection against the same request arriving twice (for example after a network drop)."""
+    rid = str(data.get("rid") or "")
+    rid_key = None
+    if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", rid):
+        rid_key = (user["key"], rid)
+        with _CHAT_LOCK:
+            done = _CHAT_DONE.get(rid_key)
+            busy = (rid_key in _CHAT_INFLIGHT) and not done
+            if not done and not busy:
+                _CHAT_INFLIGHT.add(rid_key)
+        if done:
+            yield done[0]
+            return
+        if busy:
+            yield _ev_err("Still working on your question.", 409, busy=True)
+            return
+    try:
+        for ev in _chat_core(user, data):
+            if ev["t"] == "done" and rid_key:
+                _chat_remember(rid_key, ev, 200)
+            yield ev
+    finally:
+        if rid_key:
+            with _CHAT_LOCK:
+                _CHAT_INFLIGHT.discard(rid_key)
+
+
+def _chat_handle(request: Request, data: dict):
+    """Non-streaming wrapper: returns (payload, status)."""
+    user = _chat_user(request)
+    if user is None:
+        return {"ok": False, "error": "Please sign in to use the Vault Assistant."}, 401
+    last = None
+    for ev in _chat_events(user, data):
+        if ev["t"] in ("done", "err"):
+            last = ev
+    if last is None:
+        return {"ok": False, "error": "Something went wrong. Please try again."}, 500
+    payload = {k: v for k, v in last.items() if k not in ("t", "status")}
+    return payload, (200 if last["t"] == "done" else int(last.get("status") or 500))
 
 
 def _chat_history_page(user_key: str, before: int, limit: int):
@@ -1981,6 +2225,57 @@ async def api_chat(request: Request):
         return err
     payload, status = await run_in_threadpool(_chat_handle, request, data)
     return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/chat/stream")
+async def api_chat_stream(request: Request):
+    """Streams the answer as it is written, one JSON event per line (NDJSON)."""
+    if not _chat_available():
+        return JSONResponse({"ok": False, "error": "The Vault Assistant is not available right now."}, status_code=503)
+    data, err = await _chat_json_body(request)
+    if err is not None:
+        return err
+    user = await run_in_threadpool(_chat_user, request)
+    if user is None:
+        return JSONResponse({"ok": False, "error": "Please sign in to use the Vault Assistant."}, status_code=401)
+    if not _CHAT_WORKERS.acquire(blocking=False):
+        return JSONResponse({"ok": False, "error": "The Vault Assistant is very busy right now. Please try again in a moment."}, status_code=503)
+    loop = asyncio.get_running_loop()
+    aq: asyncio.Queue = asyncio.Queue()
+
+    def put(ev):
+        loop.call_soon_threadsafe(aq.put_nowait, ev)
+
+    def worker():
+        # keeps going even if the phone loses signal, so a retry can pick up the finished answer
+        try:
+            for ev in _chat_events(user, data):
+                put(ev)
+        except Exception as exc:
+            log.exception("chat worker failed: %s", exc)
+            put(_ev_err("Something went wrong. Please try again.", 500))
+        finally:
+            _CHAT_WORKERS.release()
+            put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    async def agen():
+        while True:
+            try:
+                ev = await asyncio.wait_for(aq.get(), timeout=15)
+            except asyncio.TimeoutError:
+                yield b"\n"  # keep-alive
+                continue
+            if ev is None:
+                break
+            yield (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8")
+
+    return StreamingResponse(
+        agen(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "Content-Encoding": "identity", "X-Accel-Buffering": "no"},
+    )
 
 
 def _chat_history_api(request: Request, data: dict):
@@ -2054,7 +2349,7 @@ def admin_chat_log(request: Request, q: str = "", u: str = "", page: int = 1):
     try:
         total = int(_q(f"SELECT COUNT(*) FROM du_chat_audit {where}", tuple(params))[0][0])
         rows = _q(
-            "SELECT id, user_key, user_name, user_email, course, subject, mode, question, answer, source, created_at "
+            "SELECT id, user_key, user_name, user_email, course, subject, mode, question, answer, source, created_at, provider, model, ms_first, ms_total "
             f"FROM du_chat_audit {where} ORDER BY id DESC LIMIT ? OFFSET ?",
             tuple(params) + (per, (page - 1) * per),
         )
@@ -2071,15 +2366,21 @@ def admin_chat_log(request: Request, q: str = "", u: str = "", page: int = 1):
         base.update(kw)
         return "/admin/chat-log?" + urllib.parse.urlencode({k: v for k, v in base.items() if v not in ("", None)})
 
+    def secs(ms):
+        return f"{int(ms) / 1000:.1f}s" if ms is not None else "-"
+
     trs = []
     for r in rows:
         ans = esc_(str(r[8] or ""))
+        how = esc_(str(r[9] or ""))
+        if r[11]:
+            how += f" · {esc_(str(r[11]))} · first word {secs(r[13])} · total {secs(r[14])}"
         trs.append(
             "<tr>"
             f"<td class='t'>{esc_(_chat_ist(r[10]))}</td>"
             f"<td><a href='{esc_(link(u=r[1], page=1))}'>{esc_(str(r[2] or r[1]))}</a><div class='m'>{esc_(str(r[3] or ''))}</div></td>"
             f"<td class='m'>{esc_(str(r[4] or ''))}<br>{esc_(str(r[5] or ''))}<br>{esc_(str(r[6] or ''))}</td>"
-            f"<td><b>{esc_(str(r[7]))}</b><details><summary>Answer ({esc_(str(r[9] or ''))})</summary><div class='a'>{ans}</div></details></td>"
+            f"<td><b>{esc_(str(r[7]))}</b><details><summary>Answer ({how})</summary><div class='a'>{ans}</div></details></td>"
             "</tr>"
         )
     pages = max(1, (total + per - 1) // per)
@@ -2143,43 +2444,54 @@ def chat_widget_html(admin: bool, s_user=None) -> str:
         who = {"name": first or "there", "uid": f"u{s_user.get('id')}"}
     user_json = json.dumps(who).replace("<", "\\u003c")
     modes_json = json.dumps([{"id": k, "label": v[0]} for k, v in CHAT_MODES.items()])
+    provs_json = json.dumps([{"id": p, "label": CHAT_PROVIDER_LABELS[p]} for p in _chat_enabled_providers()])
+    admin_link = '<a id="dvcAdminLink" class="dvc-adminlink" href="/admin/chat-log">Question log (admin)</a>' if admin else ""
     return (
         CHAT_WIDGET_HTML.replace("__CHAT_MODES_JSON__", modes_json)
+        .replace("__CHAT_PROVIDERS_JSON__", provs_json)
         .replace("__CHAT_USER_JSON__", user_json)
+        .replace("__CHAT_ADMIN_LINK__", admin_link)
         .replace("__CHAT_BOTTOM__", "84px" if admin else "14px")
         .replace("__CHAT_PAD__", "170px" if admin else "96px")
     )
 
 
-CHAT_WIDGET_HTML = r"""<!-- Vault Assistant: bottom ask-bar, full-screen chat, floating badge over PDFs, menu drawer, first-time guide -->
+CHAT_WIDGET_HTML = r"""<!-- Vault Assistant: bottom ask-bar with provider picker, full-screen chat, floating badge over PDFs, menu drawer, first-time guide -->
 <div id="dvcRoot" style="--dvc-bottom:__CHAT_BOTTOM__">
 <style>
 body { padding-bottom: __CHAT_PAD__ !important; }
 body:has(.modal.active) #dvcRoot { display: none !important; }
 #dvcRoot, #dvcRoot * { box-sizing: border-box; }
+#dvcRoot [hidden] { display: none !important; }
 #dvcRoot button, #dvcRoot textarea { font-family: 'Inter', sans-serif; }
 
 /* ---- bottom ask bar ---- */
-#dvcRoot .dvc-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px)); width: min(720px, calc(100vw - 20px)); z-index: 100003; display: flex; align-items: flex-end; gap: 8px; background: var(--espresso, #1E1A17); border: 1px solid rgba(255,255,255,0.12); border-radius: 28px; padding: 7px 7px 7px 14px; box-shadow: 0 10px 30px rgba(20,16,13,0.40); transition: box-shadow 0.2s ease, border-color 0.2s ease; }
+#dvcRoot .dvc-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px)); width: min(560px, calc(100vw - 36px)); z-index: 100003; display: flex; align-items: flex-end; gap: 6px; background: var(--espresso, #1E1A17); border: 1px solid rgba(255,255,255,0.12); border-radius: 26px; padding: 6px 6px 6px 8px; box-shadow: 0 10px 30px rgba(20,16,13,0.40); transition: box-shadow 0.2s ease, border-color 0.2s ease; }
 #dvcRoot .dvc-bar:focus-within { border-color: rgba(201,152,95,0.9); box-shadow: 0 10px 30px rgba(20,16,13,0.40), 0 0 0 3px rgba(167,122,83,0.28); }
-#dvcRoot .dvc-bar-mark { flex: 0 0 auto; align-self: center; width: 30px; height: 30px; border-radius: 10px; background: var(--caramel, #A77A53); color: #FAF6F2; display: flex; align-items: center; justify-content: center; }
-#dvcRoot .dvc-bar textarea { flex: 1; min-width: 0; resize: none; max-height: 110px; border: none; outline: none; background: transparent; color: #FAF6F2; font-size: 16px; line-height: 1.4; padding: 10px 0; }
+#dvcRoot .dvc-bar-mark { flex: 0 0 auto; align-self: center; width: 30px; height: 30px; margin-left: 4px; border-radius: 10px; background: var(--caramel, #A77A53); color: #FAF6F2; display: flex; align-items: center; justify-content: center; }
+#dvcRoot .dvc-prov { flex: 0 0 auto; align-self: center; height: 30px; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 9px; border-radius: 999px; border: none; background: rgba(255,255,255,0.12); color: #FAF6F2; font-size: 11.5px; font-weight: 600; cursor: pointer; max-width: 104px; }
+#dvcRoot .dvc-prov:hover { background: rgba(255,255,255,0.2); }
+#dvcRoot .dvc-prov svg { flex: 0 0 auto; }
+#dvcRoot .dvc-prov span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#dvcRoot .dvc-pmenu { position: absolute; left: 2px; bottom: calc(100% + 10px); min-width: 190px; background: #fff; border: 1px solid var(--border-latte, #D8C7B6); border-radius: 18px; padding: 6px; box-shadow: 0 12px 30px rgba(20,16,13,0.28); z-index: 3; }
+#dvcRoot .dvc-pitem { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; background: transparent; border: none; border-radius: 12px; padding: 9px 11px; font-size: 0.88rem; color: var(--text-dark, #261E19); cursor: pointer; }
+#dvcRoot .dvc-pitem:hover { background: var(--bg-latte, #E8DDD1); }
+#dvcRoot .dvc-pitem.dvc-on { background: var(--bg-latte, #E8DDD1); font-weight: 600; }
+#dvcRoot .dvc-psub { display: block; font-size: 0.7rem; color: var(--text-muted, #7E6A5B); font-weight: 400; }
+#dvcRoot .dvc-bar textarea { flex: 1; min-width: 0; resize: none; max-height: 110px; border: none; outline: none; background: transparent; color: #FAF6F2; font-size: 16px; line-height: 1.4; padding: 9px 0; }
 #dvcRoot .dvc-bar textarea::placeholder { color: #BFA898; opacity: 1; }
-#dvcRoot .dvc-send { flex: 0 0 auto; width: 42px; height: 42px; border-radius: 50%; border: none; background: var(--caramel, #A77A53); color: #FAF6F2; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+#dvcRoot .dvc-send { flex: 0 0 auto; width: 40px; height: 40px; border-radius: 50%; border: none; background: var(--caramel, #A77A53); color: #FAF6F2; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
 #dvcRoot .dvc-send:disabled { opacity: 0.5; cursor: default; }
-#dvcRoot .dvc-send.dvc-pulse { animation: dvcPulse 1.4s ease-out infinite; }
-@keyframes dvcPulse { 0% { box-shadow: 0 0 0 0 rgba(167,122,83,0.75); } 100% { box-shadow: 0 0 0 14px rgba(167,122,83,0); } }
-@media (min-width: 900px) { #dvcRoot.dvc-full:not(.dvc-pdf) .dvc-bar { width: min(900px, calc(100vw - 20px)); } }
 
 /* ---- full-screen chat (phone: edge to edge, desktop: large centred panel) ---- */
 #dvcRoot .dvc-backdrop { display: none; position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(20,16,13,0.55); z-index: 100000; }
 @media (min-width: 900px) { #dvcRoot.dvc-full:not(.dvc-pdf) .dvc-backdrop { display: block; } }
-#dvcRoot .dvc-sheet { display: none; position: fixed; left: 0; right: 0; top: 0; bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px) + var(--dvc-bar-h, 56px) + 10px); z-index: 100002; flex-direction: column; background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); overflow: hidden; font-family: 'Inter', sans-serif; }
+#dvcRoot .dvc-sheet { display: none; position: fixed; left: 0; right: 0; top: 0; bottom: calc(var(--dvc-bottom, 14px) + var(--dvc-kb, 0px) + var(--dvc-bar-h, 54px) + 10px); z-index: 100002; flex-direction: column; background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); overflow: hidden; font-family: 'Inter', sans-serif; }
 #dvcRoot .dvc-sheet.dvc-open { display: flex; animation: dvcUp 0.22s ease-out; }
 @keyframes dvcUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes dvcUpD { from { opacity: 0; transform: translate(-50%, 14px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @media (min-width: 900px) {
-  #dvcRoot .dvc-sheet { left: 50%; right: auto; width: min(900px, 94vw); top: 16px; transform: translateX(-50%); border-radius: 24px; border: 1px solid var(--border-latte, #D8C7B6); box-shadow: 0 24px 64px rgba(20,16,13,0.45); }
+  #dvcRoot .dvc-sheet { left: 50%; right: auto; width: min(760px, 94vw); top: 16px; transform: translateX(-50%); border-radius: 24px; border: 1px solid var(--border-latte, #D8C7B6); box-shadow: 0 24px 64px rgba(20,16,13,0.45); }
   #dvcRoot .dvc-sheet.dvc-open { animation-name: dvcUpD; }
 }
 #dvcRoot .dvc-head { background: linear-gradient(135deg, #1E1A17, #2F251D); color: #FAF6F2; padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px; display: flex; align-items: center; gap: 8px; }
@@ -2205,11 +2517,8 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
 
 /* greeting / empty state */
 #dvcRoot .dvc-welcome { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; width: 100%; max-width: 640px; margin: 0 auto; }
-#dvcRoot .dvc-hello { font-family: Georgia, serif; font-size: 1.75rem; line-height: 1.2; font-weight: 700; background: linear-gradient(90deg, #8A5A2B, #C9985F); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; overflow-wrap: anywhere; }
-#dvcRoot .dvc-sub { font-size: 0.95rem; color: var(--text-muted, #7E6A5B); margin-bottom: 14px; }
-#dvcRoot .dvc-sugg { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; text-align: left; background: #fff; border: 1px solid var(--border-latte, #D8C7B6); border-radius: 16px; padding: 12px 14px; margin-bottom: 8px; font-size: 0.86rem; line-height: 1.35; cursor: pointer; color: var(--text-dark, #261E19); transition: border-color 0.15s ease, background 0.15s ease; }
-#dvcRoot .dvc-sugg:hover { border-color: var(--caramel, #A77A53); background: #FFFDFB; }
-#dvcRoot .dvc-sugg svg { flex: 0 0 auto; color: var(--caramel, #A77A53); }
+#dvcRoot .dvc-hello { font-family: Georgia, serif; font-size: 2rem; line-height: 1.2; font-weight: 700; background: linear-gradient(90deg, #8A5A2B, #C9985F); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; overflow-wrap: anywhere; }
+#dvcRoot .dvc-sub { font-size: 0.95rem; color: var(--text-muted, #7E6A5B); }
 
 /* messages */
 #dvcRoot .dvc-msg { font-size: 0.92rem; line-height: 1.6; word-wrap: break-word; overflow-wrap: anywhere; }
@@ -2225,6 +2534,8 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
 #dvcRoot .dvc-bot .dvc-h { font-family: Georgia, serif; font-size: 1.04rem; font-weight: 700; color: #7A4F26; margin-top: 4px; }
 #dvcRoot .dvc-bot ul { margin: 2px 0 8px 18px; padding: 0; }
 #dvcRoot .dvc-bot li { margin-bottom: 4px; }
+#dvcRoot .dvc-caret { display: inline-block; width: 7px; height: 1.05em; margin-left: 3px; vertical-align: text-bottom; border-radius: 2px; background: var(--caramel, #A77A53); animation: dvcCaret 0.9s steps(2, start) infinite; }
+@keyframes dvcCaret { to { visibility: hidden; } }
 #dvcRoot .dvc-mrow { margin: 8px 0; padding: 8px 10px; background: #F6EFE7; border-radius: 12px; text-align: center; overflow-x: auto; overflow-y: hidden; }
 #dvcRoot .dvc-m[data-fb] { font-family: Georgia, serif; font-style: italic; }
 #dvcRoot .dvc-bot .katex { font-size: 1.06em; }
@@ -2262,17 +2573,15 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
 
 /* ---- first-time guide ---- */
 #dvcRoot .dvc-tour { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 100000; }
-#dvcRoot .dvc-tour[hidden] { display: none; }
 #dvcRoot .dvc-tour-catch { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
-#dvcRoot .dvc-tour-spot { position: absolute; border-radius: 34px; box-shadow: 0 0 0 100vmax rgba(20,16,13,0.68); pointer-events: none; }
-#dvcRoot .dvc-tour-spot::after { content: ""; position: absolute; top: -4px; left: -4px; right: -4px; bottom: -4px; border-radius: 38px; border: 2px solid var(--caramel, #A77A53); animation: dvcRing 1.6s ease-out infinite; }
+#dvcRoot .dvc-tour-spot { position: absolute; border-radius: 32px; box-shadow: 0 0 0 100vmax rgba(20,16,13,0.68); pointer-events: none; }
+#dvcRoot .dvc-tour-spot::after { content: ""; position: absolute; top: -4px; left: -4px; right: -4px; bottom: -4px; border-radius: 36px; border: 2px solid var(--caramel, #A77A53); animation: dvcRing 1.6s ease-out infinite; }
 @keyframes dvcRing { 0% { opacity: 0.95; transform: scale(1); } 100% { opacity: 0; transform: scale(1.05); } }
 #dvcRoot .dvc-tour-card { position: absolute; left: 50%; transform: translateX(-50%); width: min(350px, calc(100vw - 24px)); background: var(--card-foam, #FBF8F5); color: var(--text-dark, #261E19); border-radius: 20px; padding: 18px 18px 16px; box-shadow: 0 18px 48px rgba(0,0,0,0.5); font-family: 'Inter', sans-serif; }
 #dvcRoot .dvc-tour-card::after { content: ""; position: absolute; left: 50%; bottom: -9px; width: 18px; height: 18px; background: var(--card-foam, #FBF8F5); transform: translateX(-50%) rotate(45deg); border-radius: 3px; }
 #dvcRoot .dvc-tour-badge { display: inline-block; background: var(--caramel, #A77A53); color: #FAF6F2; font-size: 0.72rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; margin-bottom: 9px; }
 #dvcRoot .dvc-tour-card h3 { font-family: Georgia, serif; font-size: 1.12rem; margin: 0 0 6px; }
-#dvcRoot .dvc-tour-card p { font-size: 0.85rem; line-height: 1.5; color: var(--text-muted, #7E6A5B); margin: 0 0 12px; }
-#dvcRoot .dvc-tour-try { display: block; width: 100%; text-align: left; background: #fff; border: 1px dashed var(--caramel, #A77A53); border-radius: 12px; padding: 10px 12px; font-size: 0.84rem; font-weight: 600; color: var(--text-dark, #261E19); cursor: pointer; margin-bottom: 12px; }
+#dvcRoot .dvc-tour-card p { font-size: 0.85rem; line-height: 1.5; color: var(--text-muted, #7E6A5B); margin: 0 0 14px; }
 #dvcRoot .dvc-tour-row { display: flex; gap: 8px; }
 #dvcRoot .dvc-tour-go { flex: 1; background: var(--caramel, #A77A53); color: #FAF6F2; border: none; border-radius: 12px; padding: 11px; font-size: 0.86rem; font-weight: 700; cursor: pointer; }
 #dvcRoot .dvc-tour-skip { background: transparent; color: var(--text-muted, #7E6A5B); border: 1px solid var(--border-latte, #D8C7B6); border-radius: 12px; padding: 11px 14px; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
@@ -2304,7 +2613,7 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     <button type="button" id="dvcNew" class="dvc-newchat">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New chat
     </button>
-    <a id="dvcAdminLink" class="dvc-adminlink" href="/admin/chat-log" hidden>Question log (admin)</a>
+    __CHAT_ADMIN_LINK__
     <div class="dvc-dr-label">History</div>
     <div id="dvcHistList" class="dvc-hist-list"></div>
     <button type="button" id="dvcHistClear" class="dvc-clear">Delete all my history</button>
@@ -2312,12 +2621,18 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
 </section>
 
 <div id="dvcBar" class="dvc-bar">
-  <span class="dvc-bar-mark" aria-hidden="true">
+  <span id="dvcMark" class="dvc-bar-mark" aria-hidden="true">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9L19 15z"/></svg>
   </span>
-  <textarea id="dvcInput" rows="1" maxlength="600" placeholder="Ask a study question..." aria-label="Ask a study question"></textarea>
+  <button type="button" id="dvcProv" class="dvc-prov" aria-haspopup="true" aria-expanded="false" aria-label="Choose AI provider" hidden>
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/></svg>
+    <span id="dvcProvLabel">Auto</span>
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+  </button>
+  <div id="dvcProvMenu" class="dvc-pmenu" role="menu" hidden></div>
+  <textarea id="dvcInput" rows="1" maxlength="600" placeholder="Ask anything" aria-label="Ask a question"></textarea>
   <button type="button" id="dvcSend" class="dvc-send" aria-label="Send question">
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
   </button>
 </div>
 
@@ -2329,10 +2644,9 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
   <div id="dvcTourCard" class="dvc-tour-card" role="dialog" aria-label="How to use the Vault Assistant">
     <span class="dvc-tour-badge">New</span>
     <h3>Ask your doubts right here</h3>
-    <p>Type any question from your syllabus in this box and get an exam-ready answer in seconds. Tap the menu inside the chat to find your past questions.</p>
-    <button type="button" id="dvcTourTry" class="dvc-tour-try"></button>
+    <p>Type any question from your syllabus in this box and get an exam-ready answer in seconds. Use the small button on the left to pick an AI, and the menu inside the chat to find your past questions.</p>
     <div class="dvc-tour-row">
-      <button type="button" id="dvcTourGo" class="dvc-tour-go">Try this question</button>
+      <button type="button" id="dvcTourGo" class="dvc-tour-go">Try it</button>
       <button type="button" id="dvcTourSkip" class="dvc-tour-skip">Maybe later</button>
     </div>
   </div>
@@ -2341,28 +2655,34 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
 <script>
 (function () {
   var MODES = __CHAT_MODES_JSON__;
+  var PROVIDERS = __CHAT_PROVIDERS_JSON__;
   var USER = __CHAT_USER_JSON__;
   var MODE_KEY = 'duv_chat_mode_' + USER.uid;
+  var PROV_KEY = 'duv_chat_prov_' + USER.uid;
   var TOUR_KEY = 'duv_chat_tour_v1_' + USER.uid;
   var KATEX_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/';
   var RETRY_WINDOW = 5 * 60 * 1000;
   var CONTEXT_MESSAGES = 6;
   var SPARK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2l1.9 5.6L19.5 9.5l-5.6 1.9L12 17l-1.9-5.6L4.5 9.5l5.6-1.9L12 2z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9L19 15z"/></svg>';
-  var ARROW = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M8 7h9v9"/></svg>';
   var TRASH = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3"/></svg>';
+  var CHECK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#A77A53" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>';
   var $ = function (id) { return document.getElementById(id); };
   var root = $('dvcRoot'), bar = $('dvcBar'), panel = $('dvcPanel'), logEl = $('dvcLog'), input = $('dvcInput');
   var sendBtn = $('dvcSend'), modesEl = $('dvcModes'), badge = $('dvcBadge');
   var drawer = $('dvcDrawer'), scrim = $('dvcScrim'), menuBtn = $('dvcMenuBtn'), histList = $('dvcHistList');
+  var provBtn = $('dvcProv'), provMenu = $('dvcProvMenu'), provLabel = $('dvcProvLabel'), barMark = $('dvcMark');
   var tour = $('dvcTour'), tourSpot = $('dvcTourSpot'), tourCard = $('dvcTourCard');
   if (!root || !bar || !panel) { return; }
 
-  var busy = false, tourDone = false, pdfOn = false, curJob = null, savedOverflow = null;
+  var canStream = (typeof window.ReadableStream !== 'undefined') && (typeof window.TextDecoder !== 'undefined');
+  var busy = false, tourDone = false, pdfOn = false, curJob = null, savedOverflow = null, altCount = 0;
   var conv = [];                       // this chat's messages, used as context for follow-ups
   var last = { q: '' };
-  var curMode = '5mark';
+  var curMode = '5mark', curProv = 'auto';
   try { var sm = localStorage.getItem(MODE_KEY); if (sm) { curMode = sm; } } catch (e) { /* ignore */ }
   if (!MODES.some(function (m) { return m.id === curMode; })) { curMode = '5mark'; }
+  try { var sp = localStorage.getItem(PROV_KEY); if (sp) { curProv = sp; } } catch (e) { /* ignore */ }
+  if (curProv !== 'auto' && !PROVIDERS.some(function (p) { return p.id === curProv; })) { curProv = 'auto'; }
 
   function pageCtx() {
     try {
@@ -2370,10 +2690,6 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
       return { course: p.get('course') || '', subject: p.get('subject') || '' };
     } catch (e) { return { course: '', subject: '' }; }
   }
-  var ctx = pageCtx();
-  var EXAMPLES = ['Explain photosynthesis in 5 marks', 'Difference between mitosis and meiosis', 'What is federalism? Give a 10-mark answer'];
-  if (ctx.subject) { EXAMPLES.unshift('Important 5-mark questions of ' + ctx.subject.slice(0, 40)); }
-
   function esc(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
@@ -2486,6 +2802,16 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     if (inList) { out.push('</ul>'); }
     return out.join('');
   }
+  // while an answer is still arriving: hide half-written formulas and close open bold marks
+  function stabilize(s) {
+    var o = s.lastIndexOf('\\['), c = s.lastIndexOf('\\]');
+    if (o > c) { s = s.slice(0, o); }
+    o = s.lastIndexOf('\\('); c = s.lastIndexOf('\\)');
+    if (o > c) { s = s.slice(0, o); }
+    if (((s.match(/\$\$/g) || []).length) % 2) { s = s.slice(0, s.lastIndexOf('$$')); }
+    if (((s.match(/\*\*/g) || []).length) % 2) { s += '**'; }
+    return s;
+  }
 
   /* ---- rendering ---- */
   function scrollDown() { logEl.scrollTop = logEl.scrollHeight; }
@@ -2501,25 +2827,24 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     row.appendChild(mark); row.appendChild(body);
     logEl.appendChild(row);
     scrollDown();
-    return { row: row, body: body };
+    return { row: row, body: body, mark: mark };
   }
-  function addBot(answer, meta, withActions) {
-    var r = botRow(false);
-    r.body.innerHTML = md(answer);
-    typeset(r.body);
+  function fillBot(body, answer, meta, withActions) {
+    body.innerHTML = md(answer);
+    typeset(body);
     var items = [];
     if (meta && typeof meta.remaining === 'number') { items.push(meta.remaining + ' new questions left today'); }
     if (meta && meta.note) { items.push(meta.note); }
     if (items.length) {
       var m = node('div', 'dvc-meta');
       items.forEach(function (t) { m.appendChild(node('span', '', t)); });
-      r.body.appendChild(m);
+      body.appendChild(m);
     }
     if (withActions) {
       var a = node('div', 'dvc-actions');
       var b1 = node('button', 'dvc-pill', 'Try another answer');
       b1.type = 'button';
-      b1.addEventListener('click', function () { if (last.q) { ask(last.q, { alt: ++altCount, noBubble: true }); } });
+      b1.addEventListener('click', function () { if (last.q && !busy) { ask(last.q, { alt: ++altCount, noBubble: true }); } });
       a.appendChild(b1);
       var b2 = node('button', 'dvc-pill', 'Copy');
       b2.type = 'button';
@@ -2528,28 +2853,24 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
         catch (e) { b2.textContent = 'Copy failed'; }
       });
       a.appendChild(b2);
-      r.body.appendChild(a);
+      body.appendChild(a);
     }
+  }
+  function addBot(answer, meta, withActions) {
+    var r = botRow(false);
+    fillBot(r.body, answer, meta, withActions);
     scrollDown();
     return r.row;
   }
-  var altCount = 0;
 
   function showWelcome() {
     var w = node('div', 'dvc-welcome');
-    w.appendChild(node('div', 'dvc-hello', 'Hello, ' + USER.name));
+    w.appendChild(node('div', 'dvc-hello', 'Hey weirdo'));
     w.appendChild(node('div', 'dvc-sub', 'What would you like to study today?'));
-    EXAMPLES.slice(0, 3).forEach(function (ex) {
-      var b = node('button', 'dvc-sugg');
-      b.type = 'button';
-      b.appendChild(node('span', '', ex));
-      var ic = document.createElement('span');
-      ic.innerHTML = ARROW;
-      b.appendChild(ic);
-      b.addEventListener('click', function () { ask(ex); });
-      w.appendChild(b);
-    });
     logEl.appendChild(w);
+  }
+  function updatePlaceholder() {
+    input.placeholder = conv.length ? 'Ask a follow-up...' : 'Ask anything, ' + USER.name;
   }
   function newChat() {
     if (curJob) { cancelJob(curJob, true); }
@@ -2559,6 +2880,7 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     showWelcome();
     closeDrawer();
   }
+  updatePlaceholder();
 
   /* ---- answer length buttons ---- */
   function renderModes() {
@@ -2575,6 +2897,47 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     });
   }
   renderModes();
+
+  /* ---- provider picker (small button on the left of the bar) ---- */
+  function provName() {
+    if (curProv === 'auto') { return 'Auto'; }
+    for (var i = 0; i < PROVIDERS.length; i++) { if (PROVIDERS[i].id === curProv) { return PROVIDERS[i].label; } }
+    return 'Auto';
+  }
+  function setProv(id) {
+    curProv = id;
+    try { localStorage.setItem(PROV_KEY, curProv); } catch (e) { /* ignore */ }
+    provLabel.textContent = provName();
+    renderProvMenu();
+  }
+  function closeProvMenu() { provMenu.hidden = true; provBtn.setAttribute('aria-expanded', 'false'); }
+  function renderProvMenu() {
+    provMenu.innerHTML = '';
+    function item(id, label, sub) {
+      var b = node('button', 'dvc-pitem' + (curProv === id ? ' dvc-on' : ''));
+      b.type = 'button'; b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', curProv === id ? 'true' : 'false');
+      var s = node('span', '', label);
+      if (sub) { s.appendChild(node('span', 'dvc-psub', sub)); }
+      b.appendChild(s);
+      if (curProv === id) { var c = document.createElement('span'); c.innerHTML = CHECK; b.appendChild(c); }
+      b.addEventListener('click', function () { setProv(id); closeProvMenu(); });
+      provMenu.appendChild(b);
+    }
+    item('auto', 'Auto', 'Best available');
+    PROVIDERS.forEach(function (p) { item(p.id, p.label); });
+  }
+  if (PROVIDERS.length >= 2) {
+    provBtn.hidden = false; barMark.hidden = true;
+    provLabel.textContent = provName();
+    renderProvMenu();
+    provBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (provMenu.hidden) { renderProvMenu(); provMenu.hidden = false; provBtn.setAttribute('aria-expanded', 'true'); } else { closeProvMenu(); }
+    });
+    document.addEventListener('click', function (e) {
+      if (!provMenu.hidden && !provMenu.contains(e.target) && !provBtn.contains(e.target)) { closeProvMenu(); }
+    });
+  }
 
   /* ---- saved history (kept on the server for each signed-in student) ---- */
   var hist = { items: [], more: false, loaded: false, dirty: true, loading: false, error: false };
@@ -2665,7 +3028,6 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     drawer.classList.remove('dvc-open'); scrim.classList.remove('dvc-open');
     menuBtn.setAttribute('aria-expanded', 'false');
   }
-  if (USER.uid === 'admin') { $('dvcAdminLink').hidden = false; }
 
   /* ---- layout helpers (keyboard-safe on phones) ---- */
   function syncBar() {
@@ -2691,11 +3053,8 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     input.style.height = Math.min(input.scrollHeight, 110) + 'px';
     syncBar();
   }
-  function updatePlaceholder() {
-    input.placeholder = conv.length ? 'Ask a follow-up...' : 'Ask a study question...';
-  }
 
-  /* ---- sending, with automatic retry when the network drops ---- */
+  /* ---- sending: answers stream in word by word, with automatic retry when the network drops ---- */
   function newRid() {
     var a = '';
     try {
@@ -2722,15 +3081,15 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     q = (q || '').replace(/\s+/g, ' ').trim();
     if (q.length < 3) { openSheet(); addNote('Please type a longer question.'); return; }
     busy = true; setSending(true);
-    sendBtn.classList.remove('dvc-pulse');
-    openSheet(); closeDrawer(); removeWelcome();
+    openSheet(); closeDrawer(); closeProvMenu(); removeWelcome();
     if (!opts.noBubble) { addUser(q); }
     var ctxMsgs = conv.slice();
     if (opts.alt && ctxMsgs.length >= 2) { ctxMsgs = ctxMsgs.slice(0, -2); }   // answer the same question again, without its old answer
     var c = pageCtx();
     var job = {
       q: q, alt: opts.alt || 0, rid: newRid(), started: Date.now(), tries: 0, waiting: false, cancelled: false, timer: null,
-      payload: { question: q, mode: curMode, course: c.course, subject: c.subject, alt: opts.alt || 0,
+      buffer: '', shown: 0, rendered: -1, ended: false, final: null, gotDone: false, revealing: false, ctrl: null,
+      payload: { question: q, mode: curMode, provider: curProv, course: c.course, subject: c.subject, alt: opts.alt || 0,
         history: ctxMsgs.slice(-CONTEXT_MESSAGES).map(function (m) { return { role: m.role, content: String(m.content).slice(0, 900) }; }) },
       row: botRow(true)
     };
@@ -2744,31 +3103,146 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     clearTimeout(job.timer);
     if (navigator.onLine === false) { waitNet(job); return; }
     job.waiting = false; job.tries++;
+    job.buffer = ''; job.shown = 0; job.rendered = -1; job.ended = false; job.final = null; job.gotDone = false;
     var ctrl = ('AbortController' in window) ? new AbortController() : null;
-    var timer = setTimeout(function () { if (ctrl) { ctrl.abort(); } }, 75000);
-    fetch('/api/chat', {
+    job.ctrl = ctrl;
+    var timer = null;
+    function arm() { clearTimeout(timer); timer = setTimeout(function () { if (ctrl) { ctrl.abort(); } }, 45000); }
+    function disarm() { clearTimeout(timer); }
+    arm();
+    fetch(canStream ? '/api/chat/stream' : '/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
       body: JSON.stringify(job.payload), signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) {
-      return r.json().catch(function () { return null; }).then(function (d) { return { status: r.status, data: d }; });
-    }).then(function (res) {
-      clearTimeout(timer);
-      if (job.cancelled) { return; }
-      var d = res.data;
-      if (d && d.ok) { finishJob(job, d); }
-      else if (res.status === 409 || (d && d.busy)) { jobSay(job, 'Still working on it...', true); job.timer = setTimeout(function () { attempt(job); }, 3000); }
-      else if (!d && res.status >= 500) { waitNet(job); }
-      else { failJob(job, (d && d.error) || 'Something went wrong. Please try again.', false); }
+      var ct = (r.headers && r.headers.get) ? (r.headers.get('content-type') || '') : '';
+      if (r.ok && canStream && r.body && ct.indexOf('ndjson') !== -1) { return readStream(job, r, arm, disarm); }
+      return r.json().catch(function () { return null; }).then(function (d) {
+        disarm();
+        if (job.cancelled) { return; }
+        onJson(job, r.status, d);
+      });
     }).catch(function () {
-      clearTimeout(timer);
+      disarm();
       if (job.cancelled) { return; }
       waitNet(job);
     });
   }
+  function readStream(job, res, arm, disarm) {
+    var reader = res.body.getReader(), dec = new TextDecoder(), acc = '';
+    function pump() {
+      return reader.read().then(function (r) {
+        if (job.cancelled) { try { reader.cancel(); } catch (e) { /* ignore */ } return; }
+        if (r.done) {
+          disarm();
+          if (acc.trim()) { handleLine(job, acc); }
+          if (!job.gotDone && !job.cancelled) { waitNet(job); }
+          return;
+        }
+        arm();
+        acc += dec.decode(r.value, { stream: true });
+        var parts = acc.split('\n');
+        acc = parts.pop();
+        for (var i = 0; i < parts.length; i++) { handleLine(job, parts[i]); }
+        return pump();
+      });
+    }
+    return pump();
+  }
+  function handleLine(job, line) {
+    if (!line || !line.trim()) { return; }
+    var ev;
+    try { ev = JSON.parse(line); } catch (e) { return; }
+    if (ev.t === 'd') { job.buffer += ev.x; startReveal(job); }
+    else if (ev.t === 'reset') { job.buffer = ''; job.shown = 0; job.rendered = -1; }
+    else if (ev.t === 'done') { acceptDone(job, ev); }
+    else if (ev.t === 'err') { job.gotDone = true; onError(job, ev.status, ev); }
+  }
+  function onJson(job, status, d) {
+    if (d && d.ok) { acceptDone(job, d); }
+    else if (!d && status >= 500) { waitNet(job); }
+    else { onError(job, status, d || {}); }
+  }
+  function onError(job, status, d) {
+    if (status === 409 || d.busy) {
+      jobSay(job, 'Still working on it...', true);
+      job.timer = setTimeout(function () { attempt(job); }, 3000);
+      return;
+    }
+    failJob(job, d.error || 'Something went wrong. Please try again.', false, !!d.switch);
+  }
+  function commonPrefix(a, b) {
+    var n = Math.min(a.length, b.length), i = 0;
+    while (i < n && a.charAt(i) === b.charAt(i)) { i++; }
+    return i;
+  }
+  function acceptDone(job, d) {
+    job.gotDone = true; job.final = d; job.ended = true;
+    var ans = String(d.answer || '');
+    if (job.buffer !== ans) {
+      var k = commonPrefix(job.buffer, ans);
+      if (job.shown > k) { job.shown = k; job.rendered = -1; }
+      job.buffer = ans;
+    }
+    startReveal(job);
+  }
+  function isWs(c) { return c === ' ' || c === '\n' || c === '\t' || c === '\r'; }
+  // releases the text at a steady, eased pace, always whole words, so it flows smoothly even when the network delivers it in bursts
+  function startReveal(job) {
+    if (job.revealing) { return; }
+    job.revealing = true;
+    function schedule(fn) {
+      if (document.hidden) { setTimeout(fn, 30); }
+      else if (window.requestAnimationFrame) { window.requestAnimationFrame(fn); }
+      else { setTimeout(fn, 16); }
+    }
+    function frame() {
+      if (job.cancelled || job.waiting) { job.revealing = false; return; }
+      var buf = job.buffer, len = buf.length, limit = len;
+      if (!job.ended) {
+        var i = len;
+        while (i > job.shown && !isWs(buf.charAt(i - 1))) { i--; }
+        limit = i;
+      }
+      var queued = limit - job.shown;
+      if (document.hidden) { job.shown = limit; }
+      else if (queued > 0) {
+        var target = Math.min(limit, job.shown + Math.max(3, Math.ceil(queued * 0.1)));
+        while (target < limit && !isWs(buf.charAt(target))) { target++; }
+        job.shown = target;
+      }
+      if (job.shown !== job.rendered) { renderStream(job); }
+      if (job.ended && job.shown >= len) { job.revealing = false; finalizeJob(job); return; }
+      schedule(frame);
+    }
+    schedule(frame);
+  }
+  function renderStream(job) {
+    job.rendered = job.shown;
+    var txt = stabilize(job.buffer.slice(0, job.shown)).replace(/^\s+/, '');
+    if (!txt) { return; }
+    var nearBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 90;
+    var html = md(txt);
+    if (!job.ended || job.shown < job.buffer.length) {
+      html = html.replace(/(<\/(?:p|li)>)((?:<\/ul>)?)$/, '<span class="dvc-caret"></span>$1$2');
+    }
+    job.row.body.innerHTML = html;
+    if (nearBottom) { scrollDown(); }
+  }
+  function finalizeJob(job) {
+    var d = job.final;
+    job.row.mark.classList.remove('dvc-working');
+    fillBot(job.row.body, d.answer, { remaining: d.remaining }, true);
+    if (job.alt && conv.length >= 2 && conv[conv.length - 1].role === 'assistant') { conv[conv.length - 1].content = d.answer; }
+    else { conv.push({ role: 'user', content: job.q }, { role: 'assistant', content: d.answer }); }
+    last = { q: job.q };
+    hist.dirty = true;
+    updatePlaceholder();
+    endJob(job);
+  }
   function waitNet(job) {
     if (job.cancelled) { return; }
     if (Date.now() - job.started > RETRY_WINDOW) {
-      failJob(job, 'No connection for a few minutes, so your question was not sent.', true);
+      failJob(job, 'No connection for a few minutes, so your question was not sent.', true, false);
       return;
     }
     job.waiting = true;
@@ -2777,17 +3251,7 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     clearTimeout(job.timer);
     job.timer = setTimeout(function () { attempt(job); }, delay);
   }
-  function finishJob(job, d) {
-    job.row.row.remove();
-    addBot(d.answer, { remaining: d.remaining }, true);
-    if (job.alt && conv.length >= 2 && conv[conv.length - 1].role === 'assistant') { conv[conv.length - 1].content = d.answer; }
-    else { conv.push({ role: 'user', content: job.q }, { role: 'assistant', content: d.answer }); }
-    last = { q: job.q };
-    hist.dirty = true;
-    updatePlaceholder();
-    endJob(job);
-  }
-  function failJob(job, msg, retry) {
+  function failJob(job, msg, retry, switchAuto) {
     job.row.row.remove();
     var e = addErr(msg);
     if (retry) {
@@ -2796,11 +3260,18 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
       b.addEventListener('click', function () { e.remove(); ask(job.q, { alt: job.alt, noBubble: true }); });
       e.appendChild(b);
     }
+    if (switchAuto) {
+      var s = node('button', 'dvc-link', 'Switch to Auto');
+      s.type = 'button';
+      s.addEventListener('click', function () { e.remove(); setProv('auto'); ask(job.q, { alt: job.alt, noBubble: true }); });
+      e.appendChild(s);
+    }
     endJob(job);
   }
   function cancelJob(job, silent) {
     job.cancelled = true;
     clearTimeout(job.timer);
+    try { if (job.ctrl) { job.ctrl.abort(); } } catch (e) { /* ignore */ }
     job.row.row.remove();
     if (!silent) { addNote('Cancelled. Your question was not sent.'); }
     endJob(job);
@@ -2836,7 +3307,7 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
   function closeSheet() {
     panel.classList.remove('dvc-open');
     root.classList.remove('dvc-full');
-    closeDrawer();
+    closeDrawer(); closeProvMenu();
     if (savedOverflow !== null) { document.documentElement.style.overflow = savedOverflow; savedOverflow = null; }
   }
 
@@ -2858,8 +3329,6 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
   badge.addEventListener('click', function () { openSheet(); });
 
   /* ---- first-time guide ---- */
-  var tourExample = EXAMPLES[0];
-  $('dvcTourTry').textContent = '\u201C' + tourExample + '\u201D';
   function tourSeen() {
     try { return localStorage.getItem(TOUR_KEY) === '1'; } catch (e) { return tourDone; }
   }
@@ -2880,16 +3349,11 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
     tour.hidden = true;
     markTourSeen();
     if (tryIt) {
-      input.value = tourExample;
-      autosize();
       openSheet();
-      sendBtn.classList.add('dvc-pulse');
-      addNote('Now tap the arrow button to ask this question.');
       try { input.focus(); } catch (e) { /* ignore */ }
     }
   }
   $('dvcTourGo').addEventListener('click', function () { endTour(true); });
-  $('dvcTourTry').addEventListener('click', function () { endTour(true); });
   $('dvcTourSkip').addEventListener('click', function () { endTour(false); });
   $('dvcTourCatch').addEventListener('click', function () { endTour(false); });
   function pageReady() {
@@ -2923,17 +3387,10 @@ body:has(.modal.active) #dvcRoot { display: none !important; }
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') { return; }
     if (!tour.hidden) { endTour(false); }
+    else if (!provMenu.hidden) { closeProvMenu(); }
     else if (drawer.classList.contains('dvc-open')) { closeDrawer(); }
     else if (panel.classList.contains('dvc-open')) { closeSheet(); }
   });
-
-  /* rotating placeholder so the box keeps suggesting questions */
-  var exi = 0;
-  setInterval(function () {
-    if (document.activeElement === input || input.value || conv.length || panel.classList.contains('dvc-open')) { return; }
-    exi = (exi + 1) % EXAMPLES.length;
-    input.placeholder = 'Try: ' + EXAMPLES[exi];
-  }, 3500);
 
   syncViewport();
   setTimeout(function () { tryTour(0); }, 1200);
